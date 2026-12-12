@@ -90,6 +90,14 @@ raw-window-handle = "0.6"
 # glibc's malloc_trim (src/diagnostics.rs), at the version already in the
 # build, and clips' frames in memory of their own (src/video.rs).
 libc = "0.2"
+# Inline video playback (src/video_player.rs): GStreamer streams the
+# address, decodes both tracks and times them against its own clock. The
+# bindings are the crates.io ones; the libraries themselves are the
+# system's (CI installs libgstreamer1.0-dev and the plugins-base ones,
+# plus gstreamer1.0-libav for H.264), like WebKitGTK for the web pages.
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Process Viewer's memory and processor figures (src/diagnostics.rs), and

@@ -1085,6 +1085,9 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             Command::FetchNitro => em.emit(Event::Nitro(Ok(Vec::new()))),
             Command::VoiceConnect { .. } | Command::VoiceDisconnect | Command::VoiceSelfState { .. } | Command::Camera(_) | Command::SpotifyPoll { .. } | Command::VoiceUserVolume { .. } | Command::VoiceBitrate(_) | Command::GatewaySend(_) | Command::RpcUser(_) | Command::RpcActivities(_) | Command::PresenceSettings(_) => {}
             Command::VoiceState { .. } => em.emit(Event::Error("Voice needs a real account (this is the demo).".into())),
+            Command::VoiceMove { user, channel, .. } => {
+                em.emit(Event::VoiceMoved { user, channel, result: Err("Voice needs a real account (this is the demo).".into()) })
+            }
             // Who reacted (the reaction tooltip).
             Command::Api { tag, path, .. } if path.contains("/reactions/") => {
                 em.emit(Event::Api { tag, result: Ok(json!([user(FERRIS), user(CLIPPY), user(CORRO)])) });

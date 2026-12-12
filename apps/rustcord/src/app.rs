@@ -1709,6 +1709,12 @@ impl RustCord {
             Event::Shop(result) => self.shop = Some(result),
             Event::Nitro(result) => self.nitro = Some(result),
             Event::Voice(gen, e) => self.on_voice_event(gen, e),
+            Event::VoiceMoved { user, channel, result } => {
+                if let Err(e) = result {
+                    log::warn!("voice: moving {} to {channel:?} failed: {e}", user.map_or("@me".to_string(), |u| u.to_string()));
+                    self.toast(crate::i18n::trf("Couldn't move them: {e}", &[("e", &e)]), true);
+                }
+            }
             Event::Camera(result) => self.on_camera(result),
             Event::CameraFeeds(feeds) => self.camera.set_feeds(feeds),
             Event::Stream(gen, e) => self.on_stream_event(gen, e),

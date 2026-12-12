@@ -122,6 +122,10 @@ pub enum Command {
     /// Ask the gateway to put you in (or take you out of: `channel` None) a
     /// voice channel: op 4.
     VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool },
+    /// Move someone into a voice channel, or disconnect them (`channel`
+    /// None), with `PATCH /guilds/{guild}/voice-states/{user}`. `user` None
+    /// is yourself (`@me`); Discord checks Move Members for anyone else.
+    VoiceMove { guild: Id, user: Option<Id>, channel: Option<Id> },
     /// Both halves of the voice credentials arrived: start the call.
     /// `gen` tags the call's events, so a replaced call's late events are ignored.
     VoiceConnect { gen: u64, user: Id, session_id: String, token: String, endpoint: String, server: Id, channel: Id },
@@ -262,6 +266,8 @@ pub enum Event {
     Api { tag: String, result: Result<serde_json::Value, String> },
     /// Something happened in the voice call (with its `VoiceConnect` generation).
     Voice(u64, voice::VoiceEvent),
+    /// A `VoiceMove` was answered: only a failure is shown.
+    VoiceMoved { user: Option<Id>, channel: Option<Id>, result: Result<(), String> },
     /// A call started: where its participants' camera pictures can be read.
     CameraFeeds(std::sync::Arc<voice::CameraFeeds>),
     /// The camera: on (its handle, for the preview), off, or why it couldn't start.
@@ -1099,6 +1105,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(g) = &gateway {
                     let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, mute, deaf, false)));
                 }
+            }
+            Command::VoiceMove { guild, user, channel } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = http.voice_state_update(guild, user, channel).await.map_err(|e| format!("{e:#}"));
+                    em.emit(Event::VoiceMoved { user, channel, result });
+                });
             }
             Command::VoiceConnect { gen, user, session_id, token, endpoint, server, channel } => {
                 let cfg = voice::VoiceConfig { user_id: user.0, session_id, token, endpoint, server_id: server.0, channel_id: channel.0 };

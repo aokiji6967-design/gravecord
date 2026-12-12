@@ -1225,6 +1225,116 @@ const SYSTEM_FALLBACKS: &[(&str, &str, bool)] = if cfg!(windows) {
     &[]
 };
 
+/// Linux: the font files in the system's font folders, found once and
+/// cached, beyond the known paths in `SYSTEM_FALLBACKS` (which cover only a
+/// few scripts, where each distribution keeps them): everything else that's
+/// installed — Noto's fonts for the other scripts, an emoji font, whatever
+/// the distribution or the user has — so no character is left a box.
+#[cfg(not(windows))]
+fn scanned_fallbacks() -> &'static [(String, std::path::PathBuf)] {
+    static SCAN: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> = std::sync::OnceLock::new();
+    SCAN.get_or_init(|| {
+        // Most that fit: each is kept mapped for the whole run (see
+        // `font_file`), and a lookup walks the fallback list.
+        const LIMIT: usize = 48;
+        // The families `SYSTEM_FALLBACKS` already loads (by any of their
+        // paths): scanning would only find the same files again.
+        let known_bases: Vec<String> = SYSTEM_FALLBACKS
+            .iter()
+            .filter_map(|&(_, path, _)| std::path::Path::new(path).file_stem())
+            .filter_map(|s| s.to_str())
+            .map(|stem| scan_rank_of_stem(stem).1)
+            .collect();
+        let mut dirs = vec![std::path::PathBuf::from("/usr/share/fonts"), std::path::PathBuf::from("/usr/local/share/fonts")];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join(".local/share/fonts"));
+        }
+        let mut files = Vec::new();
+        for dir in dirs {
+            collect_font_files(&dir, 0, &mut files);
+        }
+        // Broad-coverage families first (DejaVu Sans, then Noto's, then
+        // FreeSans and Liberation Sans, then the rest by name); within a
+        // family the regular or variable face, which has the characters —
+        // bold and italic add only styles.
+        let mut ranked: Vec<(u8, String, bool, &std::path::Path)> =
+            files.iter().map(|path| { let (rank, base, plain) = scan_rank(path); (rank, base, plain, path.as_path()) }).collect();
+        ranked.sort_unstable();
+        ranked.dedup_by(|a, b| a.1 == b.1);
+        let mut fallbacks = Vec::new();
+        let mut names = Vec::new();
+        for (_, _, _, path) in ranked {
+            if fallbacks.len() == LIMIT {
+                break;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if known_bases.iter().any(|base| *base == scan_rank_of_stem(stem).1) {
+                continue;
+            }
+            // A unique key: the file's path, with the separators out.
+            let key: String = format!("sys-{}", path.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>());
+            fallbacks.push((key, path.to_path_buf()));
+            names.push(stem.to_string());
+        }
+        log::info!("fonts: added {} system fallbacks: {}", fallbacks.len(), names.join(", "));
+        fallbacks
+    })
+}
+
+/// The font files under `dir`, recursively; folders and then files sorted by
+/// name, so the scan is deterministic. `depth` bounds symlink loops.
+#[cfg(not(windows))]
+fn collect_font_files(dir: &std::path::Path, depth: u8, files: &mut Vec<std::path::PathBuf>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            collect_font_files(&path, depth + 1, files);
+        } else if meta.is_file()
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+        {
+            files.push(path);
+        }
+    }
+}
+
+/// How soon a scanned font is asked for characters the known fonts lack:
+/// (family rank, the family's name without its style, whether it's the plain
+/// face). DejaVu Sans, then Noto Sans and its per-script fonts and Noto
+/// Color Emoji, then FreeSans and Liberation Sans, then the rest.
+#[cfg(not(windows))]
+fn scan_rank(path: &std::path::Path) -> (u8, String, bool) {
+    scan_rank_of_stem(path.file_stem().and_then(|s| s.to_str()).unwrap_or_default())
+}
+
+/// [`scan_rank`] for a file's stem on its own.
+#[cfg(not(windows))]
+fn scan_rank_of_stem(stem: &str) -> (u8, String, bool) {
+    let lower = stem.to_ascii_lowercase();
+    let rank = if lower.starts_with("dejavusans") {
+        0
+    } else if lower.starts_with("notosans") || lower.starts_with("notocolor") {
+        1
+    } else if lower.starts_with("freesans") {
+        2
+    } else if lower.starts_with("liberationsans") {
+        3
+    } else {
+        4
+    };
+    // NotoSansDevanagari-Bold, NotoSansDevanagari and
+    // NotoSansDevanagari[wdth,wght] are one family.
+    let base = stem.split(['[', '-']).next().unwrap_or(stem).to_string();
+    let plain = lower.ends_with("regular") || stem.contains('[');
+    (rank, base, plain)
+}
+
 /// RustCord's fonts, with the theme's in front, for an interface language.
 fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
@@ -1286,6 +1396,21 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
             .entry(FontFamily::Monospace)
             .or_default()
             .push(key.to_string());
+    }
+    // (Off Windows) Beyond the paths above, the system's font folders are
+    // scanned once (see `scanned_fallbacks`) for the rest of what's
+    // installed: their families fill in scripts neither gg sans nor those
+    // fonts have, in both kinds of text.
+    #[cfg(not(windows))]
+    for (key, path) in scanned_fallbacks() {
+        let Some(data) = font_file(path) else { continue };
+        // (egui can't draw a face it can't read: it would panic.)
+        if ttf_parser::Face::parse(&data.font, 0).is_err() {
+            continue;
+        }
+        fonts.font_data.insert(key.clone(), data);
+        fonts.families.entry(FontFamily::Proportional).or_default().push(key.clone());
+        fonts.families.entry(FontFamily::Monospace).or_default().push(key.clone());
     }
     // Math letters ("𝐑𝐮𝐥𝐞𝐬", U+1D400–1D7FF): none of the fonts above has
     // them on a Mac (Windows gets them from Segoe UI Symbol); STIX Two Math

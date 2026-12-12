@@ -873,6 +873,16 @@ impl Http {
         }
     }
 
+    /// Move someone into a voice channel, or disconnect them (`channel` None).
+    /// `user` None is yourself (`@me`): Discord checks Move Members for
+    /// anyone else, and the caller decides whether to offer that.
+    pub async fn voice_state_update(&self, guild: Id, user: Option<Id>, channel: Option<Id>) -> Result<()> {
+        let who = user.map_or_else(|| "@me".to_string(), |u| u.to_string());
+        self.request(Method::PATCH, &format!("/guilds/{guild}/voice-states/{who}"), Some(json!({ "channel_id": channel })))
+            .await?;
+        Ok(())
+    }
+
     /// Give (`add`) or take away a role.
     pub async fn set_member_role(&self, guild: Id, user: Id, role: Id, add: bool) -> Result<()> {
         let path = format!("/guilds/{guild}/members/{user}/roles/{role}");
