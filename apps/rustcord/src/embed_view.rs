@@ -9,21 +9,26 @@
 //! open in your browser instead, and downloads are refused. One player exists
 //! at a time and only after a click, so nothing is loaded for embeds you
 //! merely scroll past.
+//!
+//! That page is served over a loopback HTTP server, not a custom scheme: a
+//! `rustcord://` page sends the provider's iframe no `Referer` at all, and
+//! YouTube refuses such embeds with "Video player configuration error"
+//! (Error 153). `http://127.0.0.1:<port>/` sends a real referrer, as Discord's
+//! own `discord.com` page does.
 
 use discord::model::Id;
 use eframe::egui;
-use std::borrow::Cow;
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
 use wry::{WebContext, WebView, WebViewBuilder};
 
-/// The wrapper page's origin (wry serves `rustcord://localhost` there).
-const ORIGIN: &str = "https://rustcord.localhost";
-/// The iframe's host page, as Twitch wants it named (`parent=`).
-pub const PARENT_HOST: &str = "rustcord.localhost";
+/// The wrapper page's host, as Twitch wants it named (`parent=`), and the
+/// address the local page server binds to. Kept as a constant so the Twitch
+/// address and the page agree.
+pub const PARENT_HOST: &str = "127.0.0.1";
 /// How long a webview nobody plays in is kept (hidden) for the next play:
 /// building one is the slow part of starting a player, but it holds memory.
 pub const KEEP_WARM: Duration = Duration::from_secs(120);
@@ -41,9 +46,11 @@ pub enum Event {
 pub struct EmbedView {
     view: WebView,
     _context: Box<WebContext>,
-    /// The page the `rustcord` protocol serves: swapped for every player, so
-    /// one webview is reused instead of building a new one per play.
+    /// The page the local server serves: swapped for every player, so one
+    /// webview is reused instead of building a new one per play.
     html: Arc<Mutex<String>>,
+    /// The page's address (`http://127.0.0.1:<port>/`).
+    url: String,
     /// Page loads so far (each gets its own address, so none is cached).
     loads: u32,
     /// What is playing and in which channel; `None` while the webview only
@@ -100,39 +107,99 @@ pub fn is_web(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
-/// Is `url` the wrapper page itself? Compared as a parsed origin: a prefix test
-/// would also take `https://rustcord.localhost.example.com`.
-fn is_wrapper(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|u| match u.scheme() {
-        "https" => u.host_str() == Some(PARENT_HOST) && u.port().is_none() && u.username().is_empty() && u.password().is_none(),
-        "rustcord" => u.host_str() == Some("localhost"),
+/// Is `url` the wrapper page itself (or its blank state)? Compared against the
+/// page's own address and nothing else, so a look-alike can't pass.
+fn is_our_page(base: &str, url: &str) -> bool {
+    url == "about:blank" || url == base || url.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))
+}
+
+/// Is `url` from the wrapper page's own origin? For what the page reports
+/// about itself (player events), which some platforms name without the port.
+fn is_our_origin(base: &str, url: &str) -> bool {
+    if is_our_page(base, url) {
+        return true;
+    }
+    match (url::Url::parse(base), url::Url::parse(url)) {
+        (Ok(b), Ok(u)) => u.host_str() == b.host_str() && (u.port().is_none() || u.port() == b.port()),
         _ => false,
+    }
+}
+
+/// The one local page server: it hands the wrapper page (the one the current
+/// player swapped in) to the webview. Started on first use, loopback only, and
+/// alive for as long as RustCord is.
+struct Site {
+    /// `http://127.0.0.1:<port>/` — the page the webview loads.
+    url: String,
+    /// The page to serve; `load` swaps it for every player.
+    page: Arc<Mutex<String>>,
+}
+
+fn site() -> Result<&'static Site, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    static SITE: OnceLock<Result<Site, String>> = OnceLock::new();
+    SITE.get_or_init(|| {
+        let listener = TcpListener::bind((PARENT_HOST, 0)).map_err(|e| format!("couldn't start the player page: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let page = Arc::new(Mutex::new(String::new()));
+        let served = page.clone();
+        std::thread::Builder::new()
+            .name("rustcord-embed-page".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    // The request head ends at the first blank line; nothing
+                    // else about it matters (every path is the page).
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&head);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = if path.starts_with("/favicon") {
+                        Vec::new()
+                    } else {
+                        served.lock().unwrap_or_else(|e| e.into_inner()).clone().into_bytes()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(&body);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Site { url: format!("http://{PARENT_HOST}:{port}/"), page })
     })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 impl EmbedView {
     /// A hidden webview showing `html`, at `b` (physical pixels).
-    fn create(parent: &impl HasWindowHandle, html: String, bg: egui::Color32, b: [i32; 4]) -> Result<Self, String> {
+    fn create(parent: &impl HasWindowHandle, page_html: String, bg: egui::Color32, b: [i32; 4]) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         crate::linux::web_pages_available()?;
         let (send, events) = sync_channel(8);
         let send_popup = send.clone();
-        let html = Arc::new(Mutex::new(html));
-        let served = html.clone();
+        let site = site()?;
+        let html = site.page.clone();
+        *html.lock().unwrap_or_else(|e| e.into_inner()) = page_html;
+        let url = site.url.clone();
         // Its own profile folder: players keep their cookies (a Spotify or
         // YouTube sign-in) apart from everything else.
         let dir = crate::paths::cache_dir().map(|d| d.join("embed-player"));
         let mut context = Box::new(WebContext::new(dir));
+        let nav = url.clone();
+        let gate = url.clone();
         let builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_custom_protocol("rustcord".into(), move |_, _| {
-                let body = served.lock().unwrap_or_else(|e| e.into_inner()).clone().into_bytes();
-                wry::http::Response::builder()
-                    .header("Content-Type", "text/html; charset=utf-8")
-                    .header("Cache-Control", "no-store")
-                    .body(Cow::Owned(body))
-                    .unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(&b""[..])))
-            })
-            .with_url("rustcord://localhost/")
+            .with_url(&url)
             .with_autoplay(true)
             .with_devtools(false)
             // Shown by `place`. It may be made on a mere hover, which mustn't
@@ -141,7 +208,7 @@ impl EmbedView {
             .with_focused(false)
             .with_background_color((bg.r(), bg.g(), bg.b(), 255))
             // Only the wrapper page may be the top-level document.
-            .with_navigation_handler(|url| is_wrapper(&url) || url == "about:blank")
+            .with_navigation_handler(move |url| is_our_page(&nav, &url))
             .with_new_window_req_handler(move |url, _| {
                 if is_web(&url) {
                     let _ = send_popup.try_send(Event::Open(url));
@@ -150,7 +217,7 @@ impl EmbedView {
             })
             .with_download_started_handler(|_, _| false)
             .with_ipc_handler(move |request| {
-                if !is_wrapper(&request.uri().to_string()) {
+                if !is_our_origin(&gate, &request.uri().to_string()) {
                     return;
                 }
                 match request.body().as_str() {
@@ -160,13 +227,8 @@ impl EmbedView {
                 }
             })
             .with_bounds(wry::Rect { position: PhysicalPosition::new(b[0], b[1]).into(), size: PhysicalSize::new(b[2].max(1) as u32, b[3].max(1) as u32).into() });
-        #[cfg(windows)]
-        let builder = {
-            use wry::WebViewBuilderExtWindows;
-            builder.with_https_scheme(true)
-        };
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
-        Ok(Self { view, _context: context, html, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
+        Ok(Self { view, _context: context, html, url, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
     }
 
     /// A hidden webview on the blank page, made ahead of a likely click.
@@ -214,7 +276,7 @@ impl EmbedView {
         *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html;
         self.loads += 1;
         self.fullscreen = false;
-        let _ = self.view.load_url(&format!("{ORIGIN}/?n={}", self.loads));
+        let _ = self.view.load_url(&format!("{}?n={}", self.url, self.loads));
     }
 
     /// What the player reported since last frame.
@@ -410,15 +472,23 @@ mod tests {
     #[test]
     fn twitch_parent_is_replaced() {
         let s = player_src(Some("Twitch"), "https://player.twitch.tv/?channel=x&parent=meta.tag").unwrap();
-        assert_eq!(s, "https://player.twitch.tv/?channel=x&parent=rustcord.localhost&autoplay=true");
+        assert_eq!(s, "https://player.twitch.tv/?channel=x&parent=127.0.0.1&autoplay=true");
     }
 
     #[test]
-    fn only_the_wrapper_page_is_the_wrapper() {
-        assert!(is_wrapper("https://rustcord.localhost/?n=3") && is_wrapper("rustcord://localhost/"));
-        assert!(is_wrapper(&format!("{ORIGIN}/")));
-        for other in ["https://rustcord.localhost.example.com/", "https://rustcord.localhost@example.com/", "https://example.com/rustcord.localhost", "http://rustcord.localhost/", "rustcord://example.com/"] {
-            assert!(!is_wrapper(other), "{other}");
+    fn only_the_page_we_serve_is_the_page_we_serve() {
+        let base = "http://127.0.0.1:45123/";
+        assert!(is_our_page(base, base));
+        assert!(is_our_page(base, "http://127.0.0.1:45123/?n=3"));
+        assert!(is_our_page(base, "about:blank"));
+        for other in [
+            "http://127.0.0.1:45123.example.com/?n=3",
+            "http://127.0.0.1:45123@evil.com/",
+            "http://127.0.0.1:45124/?n=3",
+            "https://www.youtube.com/embed/x",
+            "rustcord://localhost/",
+        ] {
+            assert!(!is_our_page(base, other), "{other}");
         }
     }
 
