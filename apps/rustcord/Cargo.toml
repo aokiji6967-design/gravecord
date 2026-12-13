@@ -80,6 +80,9 @@ serde_json = "1"
 # The notification-area icon (StatusNotifierItem over D-Bus). Pure Rust: no
 # extra C library to install, unlike the AppIndicator bindings.
 ksni = { version = "0.3", features = ["blocking"] }
+# Desktop notifications (the freedesktop Notify call and its click signal,
+# src/tray.rs): the same zbus ksni already pulls in, plus its blocking API.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # The embedded web pages are WebKitGTK views there: GTK is started and pumped
 # by src/linux.rs. The version wry 0.57 uses.
 gtk = "0.18"

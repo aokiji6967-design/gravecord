@@ -1870,7 +1870,7 @@ impl RustCord {
     fn notifications_tab(&mut self, ui: &mut Ui, t: &Theme) {
         let ready = self.settings_ready(ui, t);
         section(ui, t, 0, "Overview");
-        if let Some(v) = toggle_row(ui, t, "Enable Desktop Notifications", "A Windows notification for direct messages and mentions while you're not looking at them. If you're looking for per-channel or per-server notifications, right-click the desired server icon and select Notification Settings.", self.prefs.desktop_notifications) {
+        if let Some(v) = toggle_row(ui, t, "Enable Desktop Notifications", "A desktop notification for direct messages and mentions while you're not looking at them, shown by your system's notification service (on Linux: dunst, mako or your desktop shell). If you're looking for per-channel or per-server notifications, right-click the desired server icon and select Notification Settings.", self.prefs.desktop_notifications) {
             self.prefs.desktop_notifications = v;
             self.save_prefs();
             if v {

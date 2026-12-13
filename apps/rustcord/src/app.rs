@@ -478,7 +478,7 @@ pub struct RustCord {
     badge_at: Option<Instant>,
     /// The window had a taskbar button when the badge was last looked at.
     badge_button: bool,
-    /// Where the last Windows notification came from (clicking it goes there).
+    /// Where the last desktop notification came from (clicking it goes there).
     notified: Option<(Option<Id>, Id)>,
     /// Windows' light / dark mode, looked at every few seconds while followed.
     device_theme_at: Option<Instant>,
@@ -3516,7 +3516,7 @@ impl RustCord {
         crate::ui::SPOILERS.store(spoilers, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A DM or a mention arrived: the Windows notification and the sound
+    /// A DM or a mention arrived: the desktop notification and the sound
     /// (Settings → Notifications), unless you're looking at that channel.
     fn message_alert(&mut self, guild: Option<Id>, channel: Id, author: Id, who: &str, text: &str) {
         let muted = self.store.channel_muted(channel) || guild.is_some_and(|g| self.store.guild_muted(g));

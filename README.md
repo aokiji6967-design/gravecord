@@ -70,6 +70,11 @@ administrator rights needed.
 - RustCord has a notification-area icon, and closing the window leaves it running there, as
   Discord does (turn that off in System → General → Minimize RustCord to System Tray). KDE, XFCE
   and Cinnamon show the icon out of the box; on GNOME, install the AppIndicator extension first.
+- Desktop notifications work on Linux too, through the freedesktop Notifications service
+  (`org.freedesktop.Notifications`) — the popup is shown and styled by your notification
+  daemon (dunst, mako or your desktop shell), exactly as Vesktop's are, and clicking it
+  brings RustCord up on that DM or mention. Turn them on or off in
+  **Settings → Notifications** ("Enable Desktop Notifications").
 - New on Linux, so please [report problems](https://github.com/VRonGitHub/RustCord/issues).
   Check your download with `sha256sum -c RustCord-<version>-linux-x86_64.tar.gz.sha256`.
 

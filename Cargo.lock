@@ -6171,6 +6171,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "winit",
  "wry",
+ "zbus 5.19.0",
 ]
 
 [[package]]

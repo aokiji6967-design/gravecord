@@ -6,7 +6,10 @@
 //! The icon lives on its own thread with a hidden window for its messages
 //! (plain Win32: Shell_NotifyIcon, TrackPopupMenu); picks reach the app over a
 //! channel and wake it. On Linux it is a StatusNotifierItem on the session bus
-//! (`ksni`), which is what KDE, XFCE and Cinnamon panels show.
+//! (`ksni`), which is what KDE, XFCE and Cinnamon panels show, and desktop
+//! notifications are the freedesktop `Notify` call on the same bus, which is
+//! what dunst, mako and the desktop shells show (clicking one wakes the app
+//! like a tray pick).
 
 #[cfg(not(any(windows, target_os = "linux")))]
 use std::sync::mpsc::Receiver;
@@ -33,7 +36,7 @@ pub enum TrayAction {
 #[cfg(windows)]
 pub use win::{ask_others_to_quit, from_tray, has_taskbar_button, is_foreground, notify, others_running, remove, round_corners, set_badge, taskbar_restarted, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
 #[cfg(target_os = "linux")]
-pub use linux::{remove, start};
+pub use linux::{notify, remove, start};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn start(_: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
@@ -55,7 +58,7 @@ pub fn is_foreground(_: isize) -> Option<bool> {
 pub fn take_keyboard_focus(_: isize) {}
 #[cfg(not(windows))]
 pub fn set_window_icons(_: isize) {}
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn notify(_: &str, _: &str) {}
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_badge(_: isize, _: Badge) {}
@@ -147,6 +150,121 @@ mod linux {
     /// The running tray service, kept so it can be taken down before exiting.
     static TRAY: OnceLock<Mutex<Option<ksni::blocking::Handle<Tray>>>> = OnceLock::new();
 
+    // ---- Desktop notifications (org.freedesktop.Notifications) ------------
+    //
+    // Vesktop/Electron popups on Linux go through the freedesktop
+    // Notifications interface on the session bus; dunst, mako and the
+    // desktop shells are the servers there. `Notify` shows the popup (the
+    // daemon owns its styling, stacking and expiry), and the daemon sends
+    // `NotificationClicked` with the action key "default" when it is
+    // clicked, which is handed to the app as [`TrayAction::Notification`]
+    // exactly like the Windows balloon click.
+
+    /// The interface, object and destination every server listens on.
+    const NOTIFY_DEST: &str = "org.freedesktop.Notifications";
+    const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
+    const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
+
+    /// Picks from the tray service and from a clicked notification reach the
+    /// app through this one sender; set once in [`start`].
+    static TX: OnceLock<Sender<TrayAction>> = OnceLock::new();
+    static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+    /// The session connection shared by the popup call and the click
+    /// listener. `None` until one connects (retried on the next popup).
+    static BUS: OnceLock<Mutex<Option<zbus::blocking::Connection>>> = OnceLock::new();
+
+    fn bus() -> Option<zbus::blocking::Connection> {
+        let slot = BUS.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = slot.lock() else { return None };
+        if guard.is_none() {
+            match zbus::blocking::Connection::session() {
+                Ok(conn) => *guard = Some(conn),
+                Err(e) => {
+                    log::warn!("notifications: no session bus ({e})");
+                    return None;
+                }
+            }
+        }
+        guard.clone()
+    }
+
+    fn send(action: TrayAction) {
+        if let Some(tx) = TX.get() {
+            let _ = tx.send(action);
+        }
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Listen for clicks on RustCord's popups. Started once, from [`start`],
+    /// whether or not the tray icon itself could start (GNOME without the
+    /// AppIndicator extension has no icon but still shows notifications).
+    fn watch_clicks() {
+        static WATCHING: std::sync::Once = std::sync::Once::new();
+        WATCHING.call_once(|| {
+            let _ = std::thread::Builder::new().name("rustcord-notify-clicks".into()).spawn(|| {
+                let proxy = bus().and_then(|c| {
+                    zbus::blocking::Proxy::new(&c, NOTIFY_DEST, NOTIFY_PATH, NOTIFY_IFACE)
+                });
+                let Ok(proxy) = proxy else {
+                    log::info!("notifications: click-jump unavailable (no notification server on the session bus)");
+                    return;
+                };
+                let Ok(signals) = proxy.receive_signal("NotificationClicked") else {
+                    log::info!("notifications: click-jump unavailable (could not listen for clicks)");
+                    return;
+                };
+                log::info!("notifications: popup clicks will open RustCord");
+                for msg in signals {
+                    let clicked: Result<(u32, String), _> = msg.body().deserialize_unchecked();
+                    if let Ok((_, action)) = clicked {
+                        if action == "default" {
+                            send(TrayAction::Notification);
+                        }
+                    }
+                }
+                log::info!("notifications: click listener ended");
+            });
+        });
+    }
+
+    /// A Linux desktop notification (silent: RustCord plays its own sound,
+    /// like on Windows). Runs on a side thread: the bus call is quick, but
+    /// a missing or hung daemon must never stall the UI thread that a
+    /// message alert is raised on. The daemon decides how it looks, how
+    /// long it stays and whether the app icon is shown (the themed
+    /// `rustcord` icon, as in the desktop entry).
+    pub fn notify(title: &str, text: &str) {
+        let (title, text) = (title.to_owned(), text.to_owned());
+        let _ = std::thread::Builder::new().name("rustcord-notify".into()).spawn(move || {
+            let Some(conn) = bus() else { return };
+            let Ok(proxy) = zbus::blocking::Proxy::new(&conn, NOTIFY_DEST, NOTIFY_PATH, NOTIFY_IFACE) else {
+                log::warn!("notifications: no notification server (org.freedesktop.Notifications unreachable)");
+                return;
+            };
+            // Notify(app_name, replaces_id, app_icon, summary, body, actions,
+            // hints, expire_timeout): replaces 0 never stacks onto an older
+            // popup, expire 0 leaves the timeout to the daemon's rules, and
+            // no hints/actions keeps the popup plain, like Vesktop's.
+            type Hints = std::collections::HashMap<String, zbus::zvariant::Value<'static>>;
+            let args: (&str, u32, &str, String, String, Vec<&str>, Hints, i32) = (
+                "RustCord",
+                0,
+                "rustcord",
+                title,
+                if text.is_empty() { " ".into() } else { text },
+                Vec::new(),
+                Hints::new(),
+                0,
+            );
+            let notified: Result<u32, _> = proxy.call("Notify", &args);
+            if let Err(e) = notified {
+                log::warn!("notifications: popup not shown ({e})");
+            }
+        });
+    }
+
     struct Tray {
         tx: Sender<TrayAction>,
         ctx: eframe::egui::Context,
@@ -231,6 +349,11 @@ mod linux {
     pub fn start(ctx: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
         use ksni::blocking::TrayMethods;
         let (tx, rx) = std::sync::mpsc::channel();
+        // Notifications work even if the tray icon cannot start, so the
+        // click listener and the shared sender are set up first.
+        let _ = TX.set(tx.clone());
+        let _ = CTX.set(ctx.clone());
+        watch_clicks();
         match (Tray { tx, ctx }).spawn() {
             Ok(handle) => {
                 *TRAY.get_or_init(|| Mutex::new(None)).lock().ok()? = Some(handle);

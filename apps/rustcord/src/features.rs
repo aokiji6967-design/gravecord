@@ -435,7 +435,8 @@ pub struct LocalPrefs {
     /// frameless window in place: no check while it stays the same.
     pub frame_checked: String,
     // ---- Notifications ----
-    /// Windows notifications for DMs and mentions while you're elsewhere.
+    /// Desktop notifications for DMs and mentions while you're elsewhere
+    /// (Windows tray balloon; on Linux the freedesktop Notify popup).
     pub desktop_notifications: bool,
     /// The red badge on the taskbar button (mention count, or a dot for unreads).
     pub unread_badge: bool,
