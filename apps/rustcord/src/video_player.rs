@@ -695,8 +695,9 @@ mod gstreamer_backend {
         Ok(sink)
     }
 
-    /// Interleaved native-endian floats, from an `F32` buffer's bytes
-    /// (the map's memory can't be assumed aligned, so no casting).
+    /// Interleaved native-endian floats, from an `F32LE` / `F32BE`
+    /// buffer's bytes (the map's memory can't be assumed aligned, so no
+    /// casting).
     fn as_f32(bytes: &[u8]) -> Vec<f32> {
         let mut out = Vec::with_capacity(bytes.len() / 4);
         for c in bytes.chunks_exact(4) {
@@ -779,8 +780,14 @@ mod gstreamer_backend {
         };
         let aconv = make_element("audioconvert")?;
         let afilter = {
+            // The format name has to carry the byte order (`F32LE` /
+            // `F32BE`, the same order `as_f32` reads): GStreamer has no
+            // bare `F32`, so a filter asking for one never links and the
+            // pipeline was reported as unassemblable whenever the file
+            // had a sound track.
+            let format = if cfg!(target_endian = "little") { "F32LE" } else { "F32BE" };
             let caps = gst::Caps::builder("audio/x-raw")
-                .field("format", "F32")
+                .field("format", format)
                 .field("layout", "interleaved")
                 .build();
             gst::ElementFactory::make("capsfilter")
@@ -924,14 +931,24 @@ mod gstreamer_backend {
         )?;
 
         let pipeline = gst::Pipeline::with_name("rustcord-video");
+        // Every step says which call failed, so the player's message (and
+        // the log) names it instead of the same five words for all of
+        // them.
         let parts: [&gst::Element; 7] = [&decoder, &vconv, &vfilter, vsink.upcast_ref(), &aconv, &afilter, asink.upcast_ref()];
-        for el in parts {
-            pipeline.add(el).map_err(|_| "couldn't assemble the pipeline")?;
+        let names = ["uridecodebin", "videoconvert", "picture filter", "picture sink", "audioconvert", "sound filter", "sound sink"];
+        for (name, el) in names.iter().zip(parts) {
+            pipeline
+                .add(el)
+                .map_err(|_| format!("couldn't assemble the pipeline: add failed: {name}"))?;
         }
-        vconv.link(&vfilter).map_err(|_| "couldn't assemble the pipeline")?;
-        vfilter.link(&vsink).map_err(|_| "couldn't assemble the pipeline")?;
-        aconv.link(&afilter).map_err(|_| "couldn't assemble the pipeline")?;
-        afilter.link(&asink).map_err(|_| "couldn't assemble the pipeline")?;
+        vconv.link(&vfilter)
+            .map_err(|_| "couldn't assemble the pipeline: link failed: videoconvert -> picture filter".to_string())?;
+        vfilter.link(&vsink)
+            .map_err(|_| "couldn't assemble the pipeline: link failed: picture filter -> picture sink".to_string())?;
+        aconv.link(&afilter)
+            .map_err(|_| "couldn't assemble the pipeline: link failed: audioconvert -> sound filter".to_string())?;
+        afilter.link(&asink)
+            .map_err(|_| "couldn't assemble the pipeline: link failed: sound filter -> sound sink".to_string())?;
 
         // The tracks appear as the file is probed: the picture to the BGRA
         // branch, the sound to the F32 branch, anything else (subtitles)
