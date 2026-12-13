@@ -263,6 +263,14 @@ impl EmbedView {
             })
             .with_bounds(wry::Rect { position: PhysicalPosition::new(b[0], b[1]).into(), size: PhysicalSize::new(b[2].max(1) as u32, b[3].max(1) as u32).into() });
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
+        // On Linux (wry/WebKitGTK on X11) it starts hidden, but its
+        // initial hide lands before the child X11 window is attached, so
+        // the blank 640x360 page stays mapped at the top-left over the
+        // chat. Hide it again now that it exists, and park it at 1x1:
+        // neither the visibility flag nor the creation bounds can be
+        // trusted to keep it off screen.
+        let _ = view.set_visible(false);
+        let _ = view.set_bounds(wry::Rect { position: PhysicalPosition::new(0, 0).into(), size: PhysicalSize::new(1, 1).into() });
         Ok(Self { view, _context: context, html, url, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, loaded: false, load_started: Instant::now(), placed: None })
     }
 
@@ -339,7 +347,7 @@ impl EmbedView {
     }
 
     pub fn hide(&mut self) {
-        if self.visible {
+        if self.visible || self.playing.is_none() {
             self.visible = false;
             self.placed = None;
             let _ = self.view.set_visible(false);
