@@ -207,7 +207,7 @@ mod linux {
                 let proxy = bus().and_then(|c| {
                     zbus::blocking::Proxy::new(&c, NOTIFY_DEST, NOTIFY_PATH, NOTIFY_IFACE).ok()
                 });
-                let Ok(proxy) = proxy else {
+                let Some(proxy) = proxy else {
                     log::info!("notifications: click-jump unavailable (no notification server on the session bus)");
                     return;
                 };
