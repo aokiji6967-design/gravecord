@@ -380,25 +380,29 @@ impl TubePlayer {
         let play_r = Rect::from_min_size(bar.min, egui::vec2(bar_h, bar_h));
         let play_b = ui.interact(play_r, ui.id().with("tube-play"), Sense::click());
         let play_tip = if st.playing { "Pause" } else { "Play" };
-        play_b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(play_tip));
-        if play_b.clicked() {
+        let play_clicked = play_b.clicked();
+        let play_hovered = play_b.hovered();
+        play_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(play_tip));
+        if play_clicked {
             self.player.toggle();
         }
         let open_r = Rect::from_min_size(egui::pos2(bar.right() - 72.0, bar.top()), egui::vec2(bar_h, bar_h));
         let open_b = ui.interact(open_r, ui.id().with("tube-open"), Sense::click());
-        open_b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open in Browser"));
         let open_clicked = open_b.clicked();
+        let open_hovered = open_b.hovered();
+        open_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open in Browser"));
         let mute_r = Rect::from_min_size(egui::pos2(bar.right() - 36.0, bar.top()), egui::vec2(bar_h, bar_h));
         let mute_b = ui.interact(mute_r, ui.id().with("tube-mute"), Sense::click());
         let mute_tip = if self.player.muted { "Unmute" } else { "Mute" };
-        mute_b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(mute_tip));
         let mute_clicked = mute_b.clicked();
+        let mute_hovered = mute_b.hovered();
+        mute_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(mute_tip));
         let painter = ui.painter_at(bar);
         painter.rect_filled(bar, 0.0, crate::style::rgba(255, 255, 255, 14));
         let paint_btn = |r: Rect, glyph: &str, size: f32, hovered: bool| {
             painter.text(r.center(), Align2::CENTER_CENTER, glyph, crate::style::icon_font(size), Color32::WHITE.gamma_multiply(if hovered { 1.0 } else { 0.85 }));
         };
-        paint_btn(play_r, glyph, 18.0, play_b.hovered());
+        paint_btn(play_r, glyph, 18.0, play_hovered);
         if open_clicked {
             self.open_url = Some(self.open_target());
             self.closing = true;
@@ -438,9 +442,9 @@ impl TubePlayer {
             }
             sr.on_hover_cursor(CursorIcon::PointingHand);
         }
-        paint_btn(open_r, "\u{E8A7}", 15.0, open_b.hovered());
+        paint_btn(open_r, "\u{E8A7}", 15.0, open_hovered);
         let mg = if self.player.muted { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
-        paint_btn(mute_r, mg, 17.0, mute_b.hovered());
+        paint_btn(mute_r, mg, 17.0, mute_hovered);
     }
 
     /// Draw the window (called every frame while it is open). The cleared
