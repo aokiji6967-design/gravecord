@@ -635,5 +635,12 @@ installed): Linux inline video failed with "couldn't assemble the pipeline"
 (`apps/rustcord/src/video_player.rs`) because the GStreamer audio branch
 asked for `audio/x-raw,format=F32` — GStreamer 1.x format names carry the
 byte order (`F32LE`/`F32BE`) — so `audioconvert` never linked and every
-video with a sound track broke. The filter now uses the target's byte
+video with a sound track broke. The filter then used the target's byte
 order, and each pipeline assembly error names the step that failed.
+
+Follow-up (commit `dc377e9`, Linux build run `49084747204`): the sound was
+late and could stick, because the app queued it and paced it a second time
+against the picture. It now goes through a real GStreamer audio sink
+(`pulsesink`/`pipewiresink`/`alsasink`/`autoaudiosink`), which provides the
+pipeline clock and reports its device latency, so picture, sound, pause and
+seek all run off one clock; mute is the sink's own switch.
