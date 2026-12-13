@@ -61,6 +61,9 @@ struct Ctl {
     paused: AtomicBool,
     /// The player's mute button: the Linux pipeline's sound output follows it.
     muted: AtomicBool,
+    /// The player's volume (0-1, f32 bits): the level the sound output
+    /// plays at while not muted.
+    volume: AtomicU64,
     /// Position (seconds) the picture should jump to.
     seek: Mutex<Option<f64>>,
     /// Bumped on every seek: sound decoded for an older position is dropped.
@@ -79,6 +82,15 @@ impl Ctl {
     fn picture_now(&self) -> Option<f64> {
         let (at, secs) = (*self.clock.lock().ok()?)?;
         Some(secs + at.elapsed().as_secs_f64())
+    }
+
+    /// The level the sound currently plays at: 0 while muted.
+    fn level(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            f32::from_bits(self.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+        }
     }
 
     fn set_clock(&self, clock: Option<(Instant, f64)>) {
@@ -104,6 +116,11 @@ pub struct VideoPlayer {
     sink: Option<rodio::Player>,
     audio_started: bool,
     pub muted: bool,
+    /// The player's volume (0-1), kept across mute toggles.
+    pub volume: f32,
+    /// When this player started (for the first-frame timing log).
+    spawned_at: Instant,
+    first_frame_logged: bool,
     /// Fill the window (Discord's full-screen button).
     pub fullscreen: bool,
 }
@@ -255,6 +272,8 @@ impl VideoPlayer {
     fn spawn(ctx: &egui::Context, url: String, audio_url: Option<String>, muted: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared { loading: true, ..Default::default() }));
         let ctl = Arc::new(Ctl::default());
+        ctl.muted.store(muted, Ordering::Relaxed);
+        ctl.volume.store(1.0f32.to_bits(), Ordering::Relaxed);
         let (sh, c, ctx2, u, a) = (shared.clone(), ctl.clone(), ctx.clone(), url.clone(), audio_url.clone());
         let _ = std::thread::Builder::new().name("rustcord-video".into()).spawn(move || {
             if let Err(e) = run_pair(&u, a.as_deref(), &sh, &c, &ctx2) {
@@ -265,7 +284,7 @@ impl VideoPlayer {
                 ctx2.request_repaint();
             }
         });
-        Self { url, shared, ctl, texture: None, sink: None, audio_started: false, muted, fullscreen: false }
+        Self { url, shared, ctl, texture: None, sink: None, audio_started: false, muted, volume: 1.0, spawned_at: Instant::now(), first_frame_logged: false, fullscreen: false }
     }
 
     pub fn state(&self) -> VideoState {
@@ -283,10 +302,15 @@ impl VideoPlayer {
     pub fn pump(&mut self, ctx: &egui::Context, audio: &mut AudioPlayer) {
         // The Linux pipeline owns the sound; it only needs the button.
         self.ctl.muted.store(self.muted, Ordering::Relaxed);
+        self.ctl.volume.store(self.volume.to_bits(), Ordering::Relaxed);
         let (frame, sound, started, finished) = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.frame.take(), s.audio.take(), s.started, s.finished)
         };
+        if started && !self.first_frame_logged {
+            self.first_frame_logged = true;
+            log::info!("video: first frame in {} ms", self.spawned_at.elapsed().as_millis());
+        }
         if let Some(img) = frame {
             match &mut self.texture {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -298,7 +322,7 @@ impl VideoPlayer {
                 let source = StreamSource { rx, ctl: self.ctl.clone(), current: Vec::new().into_iter(), channels, rate, held: None, exact: true, gen: 0 };
                 match audio.open_source_sink(source) {
                     Ok(sink) => {
-                        sink.set_volume(if self.muted { 0.0 } else { 1.0 });
+                        sink.set_volume(self.level());
                         self.sink = Some(sink);
                         self.audio_started = false;
                     }
@@ -376,12 +400,33 @@ impl VideoPlayer {
         }
     }
 
-    pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
+    /// The level the sound plays at: 0 while muted.
+    fn level(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    /// Push mute + volume to wherever the sound is playing.
+    fn push_volume(&self) {
         self.ctl.muted.store(self.muted, Ordering::Relaxed);
+        self.ctl.volume.store(self.volume.to_bits(), Ordering::Relaxed);
         if let Some(s) = &self.sink {
-            s.set_volume(if self.muted { 0.0 } else { 1.0 });
+            s.set_volume(self.level());
         }
+    }
+
+    /// Set the volume (0-1); mute state is unchanged.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.push_volume();
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.push_volume();
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.set_muted(!self.muted);
     }
 }
 
@@ -769,12 +814,16 @@ mod gstreamer_backend {
         None
     }
 
-    /// Mute (or unmute) without touching the clock: the sink's own switch.
-    fn set_muted(sink: &gst::Element, muted: bool) {
+    /// Play the sound at `level` (0-1) without touching the clock: the
+    /// sink's own volume (its mute switch follows, so a level of 0 is
+    /// silent either way the sink is read).
+    fn set_level(sink: &gst::Element, level: f32) {
+        let level = level.clamp(0.0, 1.0) as f64;
+        if sink.find_property("volume").is_some() {
+            sink.set_property("volume", level);
+        }
         if sink.find_property("mute").is_some() {
-            sink.set_property("mute", muted);
-        } else if sink.find_property("volume").is_some() {
-            sink.set_property("volume", if muted { 0.0 } else { 1.0 });
+            sink.set_property("mute", level <= 0.0);
         }
     }
 
@@ -915,7 +964,7 @@ mod gstreamer_backend {
         // together without the app timing anything.
         let asink = audio_sink();
         if let Some(sink) = &asink {
-            set_muted(sink, ctl.muted.load(Ordering::Relaxed));
+            set_level(sink, ctl.level());
         }
 
         // The picture: exactly the fields the Windows `on_frame` fills.
@@ -1033,18 +1082,18 @@ mod gstreamer_backend {
 
         let started_at = Instant::now();
         let mut paused_now = false;
-        let mut muted_now = ctl.muted.load(Ordering::Relaxed);
+        let mut level_now = ctl.level();
         let mut have_duration = false;
         loop {
             if ctl.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            // The player's mute button, without touching the clock.
-            let want_muted = ctl.muted.load(Ordering::Relaxed);
-            if want_muted != muted_now {
-                muted_now = want_muted;
+            // The player's volume / mute, without touching the clock.
+            let want_level = ctl.level();
+            if want_level != level_now {
+                level_now = want_level;
                 if let Some(sink) = &asink {
-                    set_muted(sink, muted_now);
+                    set_level(sink, level_now);
                 }
             }
             // Pause / resume move the whole pipeline: no frames are

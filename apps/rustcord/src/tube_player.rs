@@ -369,48 +369,6 @@ fn which_in_path(name: &str) -> Option<String> {
     None
 }
 
-/// The result of one yt-dlp run: the stream addresses it printed, its
-/// refusal reason, or that it could not be run at all.
-enum YtRun {
-    Urls(Vec<String>),
-    Refused(Option<String>),
-    SpawnFailed(std::io::Error),
-}
-
-/// One `yt-dlp -g` run for `watch`. `fast` passes `--no-js-runtimes`:
-/// without a JS runtime yt-dlp skips solving YouTube's JS challenge,
-/// which locally more than halves extraction (3-6 s instead of
-/// 8-11 s, measured across several videos). The trade: no progressive
-/// (muxed) formats without JS, so the fast pass comes back as a
-/// demuxed pair, which the paired player handles — its addresses were
-/// verified serving fine — and some videos may refuse outright, which
-/// is why `resolve` falls through to a full pass on any fast failure.
-/// An old yt-dlp that does not know the flag just refuses the fast
-/// pass instantly and lands on the same fallback.
-fn run_yt_dlp(exe: &str, format: &str, watch: &str, fast: bool) -> YtRun {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--no-playlist", "--no-warnings", "--socket-timeout", "15"]);
-    if fast {
-        cmd.arg("--no-js-runtimes");
-    }
-    cmd.args(["-g", "-f", format, "--", watch]);
-    match cmd.output() {
-        Ok(o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            YtRun::Urls(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
-        }
-        Ok(o) => {
-            // yt-dlp said no (removed video, age gate, …): its first stderr
-            // line says why, trimmed and short; the webview player is the
-            // honest fallback either way.
-            let err = String::from_utf8_lossy(&o.stderr);
-            let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            YtRun::Refused((!line.is_empty()).then(|| format!("yt-dlp: {}", line.chars().take(160).collect::<String>())))
-        }
-        Err(e) => YtRun::SpawnFailed(e),
-    }
-}
-
 /// Printed stream addresses → the outcome to play: one is a muxed
 /// stream, two (or more) a demuxed picture+sound pair.
 fn urls_outcome(urls: &[String]) -> TubeOutcome {
@@ -421,10 +379,15 @@ fn urls_outcome(urls: &[String]) -> TubeOutcome {
     }
 }
 
-/// Ask yt-dlp for the stream addresses of `watch`: the fast
-/// (no-JS-runtime) pass first, the full pass behind it. Runs on its
-/// own thread (extraction takes seconds); failures come back as
-/// data, never panics, and the caller decides what to tell the user.
+/// Ask yt-dlp for the stream addresses of `watch`. Two passes race
+/// (the fast no-JS one and the full one behind it): timings vary a
+/// lot per video — some are 3 s no-JS vs 6 s full, others 13 s vs
+/// 8 s — so the wall clock should be the faster of the two, not a
+/// fixed order (a fast pass that hangs/fails also no longer wastes
+/// its whole run before the full one starts). The loser is killed
+/// the moment the winner lands; addresses are identical in kind
+/// (muxed, or a demuxed pair), only the pass differs. Runs on its
+/// own thread; failures come back as data, never panics.
 fn resolve(watch: &str) -> TubeOutcome {
     let t0 = Instant::now();
     let Some(exe) = yt_dlp() else { return TubeOutcome::Webview };
@@ -434,25 +397,88 @@ fn resolve(watch: &str) -> TubeOutcome {
     // H.264 is preferred within the pair: it decodes everywhere, while
     // AV1 (the other 720p mp4s) needs a decoder some installs lack.
     let format = "best[height<=720][ext=mp4]/bestvideo[height<=720][ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best";
-    let finish = |out: TubeOutcome, fast: bool| {
-        log::info!("tube player: resolved {watch} in {} ms{}", t0.elapsed().as_millis(), if fast { " (no-js fast pass)" } else { "" });
-        cache_put(watch, &out);
-        out
-    };
-    if let YtRun::Urls(urls) = run_yt_dlp(&exe, format, watch, true) {
-        if !urls.is_empty() {
-            return finish(urls_outcome(&urls), true);
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let mut kids: Vec<std::process::Child> = Vec::new();
+    let mut spawned = 0usize;
+    for fast in [true, false] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--no-playlist", "--no-warnings", "--socket-timeout", "15"]);
+        if fast {
+            cmd.arg("--no-js-runtimes");
+        }
+        cmd.args(["-g", "-f", format, "--", watch])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                spawned += 1;
+                if let Some(mut so) = child.stdout.take() {
+                    let mut se = child.stderr.take();
+                    let tx2 = tx.clone();
+                    let _ = std::thread::Builder::new().name("rustcord-tube-pass".into()).spawn(move || {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        let _ = so.read_to_end(&mut buf);
+                        let mut ebuf = Vec::new();
+                        if let Some(mut e) = se.take() {
+                            let _ = e.read_to_end(&mut ebuf);
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let urls: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                        let etext = String::from_utf8_lossy(&ebuf);
+                        let line = etext.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                        let refusal = (!line.is_empty()).then(|| format!("yt-dlp: {}", line.chars().take(160).collect::<String>()));
+                        let _ = tx2.send((fast, urls, refusal));
+                    });
+                }
+                kids.push(child);
+            }
+            Err(e) => {
+                log::info!("tube player: couldn't run yt-dlp ({e})");
+                return TubeOutcome::Webview;
+            }
         }
     }
-    match run_yt_dlp(&exe, format, watch, false) {
-        YtRun::Urls(urls) => finish(urls_outcome(&urls), false),
-        YtRun::Refused(msg) => {
-            log::info!("tube player: yt-dlp refused {watch} ({:?})", msg.as_deref());
-            TubeOutcome::Failed(msg)
+    drop(tx);
+    let mut refusals: Vec<(bool, Option<String>)> = Vec::new();
+    let mut done_passes = 0usize;
+    // First non-empty answer wins; empty/refused passes are noted but
+    // never block the other one.
+    let winner = loop {
+        if done_passes >= spawned {
+            break None;
         }
-        YtRun::SpawnFailed(e) => {
-            log::info!("tube player: couldn't run yt-dlp ({e})");
-            TubeOutcome::Webview
+        match rx.recv() {
+            Ok((fast, urls, refusal)) => {
+                done_passes += 1;
+                if !urls.is_empty() {
+                    break Some((fast, urls));
+                }
+                refusals.push((fast, refusal));
+            }
+            Err(_) => break None,
+        }
+    };
+    for k in &mut kids {
+        let _ = k.kill();
+        let _ = k.wait();
+    }
+    match winner {
+        Some((fast, urls)) => {
+            let out = urls_outcome(&urls);
+            log::info!("tube player: resolved {watch} in {} ms{}", t0.elapsed().as_millis(), if fast { " (no-js fast pass)" } else { " (full pass)" });
+            cache_put(watch, &out);
+            out
+        }
+        None => {
+            // Both refused/empty: the full pass's refusal is the honest
+            // one (the fast pass refuses some videos outright); fall
+            // back to either refusal, then the generic message.
+            let msg = refusals.iter().find(|(f, _)| !*f).and_then(|(_, m)| m.clone())
+                .or_else(|| refusals.iter().find_map(|(_, m)| m.clone()))
+                .unwrap_or_else(|| crate::i18n::tr("yt-dlp found no streams for this video.").to_string());
+            log::info!("tube player: yt-dlp refused {watch} ({msg:?})");
+            TubeOutcome::Failed(Some(msg))
         }
     }
 }
@@ -472,6 +498,10 @@ pub struct TubePlayer {
     /// a spinner) and the player starts the moment they arrive.
     player: Option<crate::video_player::VideoPlayer>,
     muted: bool,
+    /// The volume (0-1) the slider shows; kept in step with the player.
+    volume: f32,
+    /// While true the volume rail is expanded (hover/drag/keyboard).
+    vol_open: bool,
     /// The window asked to close (its ✕), or was closed from the chat side.
     closing: bool,
     /// The user has resized the window: stop re-telling it the initial size.
@@ -502,6 +532,8 @@ impl TubePlayer {
             title,
             player: Some(crate::video_player::VideoPlayer::start_pair(ctx, video, audio, false)),
             muted: false,
+            volume: 1.0,
+            vol_open: false,
             closing: false,
             sized: false,
             open_url: None,
@@ -526,6 +558,8 @@ impl TubePlayer {
             title,
             player: None,
             muted: false,
+            volume: 1.0,
+            vol_open: false,
             closing: false,
             sized: false,
             open_url: None,
@@ -535,7 +569,22 @@ impl TubePlayer {
     /// Streams arrived: start (or restart) the player (`audio: None` is
     /// one muxed stream address).
     pub fn set_urls(&mut self, ctx: &egui::Context, video: String, audio: Option<String>) {
-        self.player = Some(crate::video_player::VideoPlayer::start_pair(ctx, video, audio, self.muted));
+        let mut p = crate::video_player::VideoPlayer::start_pair(ctx, video, audio, self.muted);
+        p.set_volume(self.volume);
+        self.player = Some(p);
+    }
+
+    /// Set the volume (slider drag / wheel / keys): mute clears so the
+    /// change is heard, like a media player's volume control.
+    fn apply_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.0);
+        if self.volume > 0.0 {
+            self.muted = false;
+        }
+        if let Some(p) = &mut self.player {
+            p.set_volume(self.volume);
+            p.set_muted(self.muted);
+        }
     }
 
     /// No player yet: still resolving.
@@ -636,14 +685,21 @@ impl TubePlayer {
         if play_clicked {
             self.toggle();
         }
-        let open_r = Rect::from_min_size(egui::pos2(bar.right() - 72.0, bar.top()), egui::vec2(bar_h, bar_h));
+        let mute_r = Rect::from_min_size(egui::pos2(bar.right() - 36.0, bar.top()), egui::vec2(bar_h, bar_h));
+        let open_r = Rect::from_min_size(egui::pos2(mute_r.left() - 151.0, bar.top()), egui::vec2(bar_h, bar_h));
         let open_b = ui.interact(open_r, ui.id().with("tube-open"), Sense::click());
         let open_clicked = open_b.clicked();
         let open_hovered = open_b.hovered();
         open_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open in Browser"));
-        let mute_r = Rect::from_min_size(egui::pos2(bar.right() - 36.0, bar.top()), egui::vec2(bar_h, bar_h));
         let mute_b = ui.interact(mute_r, ui.id().with("tube-mute"), Sense::click());
-        let mute_tip = if self.muted { "Unmute" } else { "Mute" };
+        let mute_tip_owned;
+        let mute_tip: &str = if self.muted || self.volume <= 0.0 {
+            mute_tip_owned = crate::i18n::tr("Unmute");
+            &mute_tip_owned
+        } else {
+            mute_tip_owned = format!("{}: {:.0}%", crate::i18n::tr("Volume"), self.volume * 100.0);
+            &mute_tip_owned
+        };
         let mute_clicked = mute_b.clicked();
         let mute_hovered = mute_b.hovered();
         mute_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(mute_tip));
@@ -657,11 +713,65 @@ impl TubePlayer {
             self.open_url = Some(self.open_target());
             self.closing = true;
         }
+        let vol_open_want = mute_hovered || self.vol_open;
+        if self.vol_open {
+            let vol_rail = Rect::from_min_max(egui::pos2(mute_r.left() - 100.0, bar.center().y - 3.0), egui::pos2(mute_r.left() - 15.0, bar.center().y + 3.0));
+            let vr = ui.interact(vol_rail.expand2(egui::vec2(0.0, 9.0)), ui.id().with("tube-vol"), Sense::click_and_drag());
+            let at = |x: f32| ((x - vol_rail.left()) / vol_rail.width()).clamp(0.0, 1.0);
+            let shown = match vr.interact_pointer_pos().filter(|_| vr.dragged()) {
+                Some(pos) => at(pos.x),
+                None => self.volume,
+            };
+            if vr.drag_started() || vr.dragged() || vr.clicked() {
+                if let Some(pos) = vr.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+                    self.apply_volume(at(pos.x));
+                }
+            }
+            if vr.hovered() || vr.dragged() {
+                self.vol_open = true;
+            }
+            painter.rect_filled(vol_rail, 3.0, crate::style::rgba(201, 202, 206, 77));
+            let filled = Rect::from_min_max(vol_rail.min, egui::pos2(vol_rail.left() + vol_rail.width() * shown.clamp(0.0, 1.0), vol_rail.max.y));
+            painter.rect_filled(filled, 3.0, Color32::from_rgb(0x58, 0x65, 0xf2));
+            if vr.hovered() || vr.dragged() {
+                painter.circle_filled(egui::pos2(filled.right(), vol_rail.center().y), 6.0, Color32::WHITE);
+            }
+            vr.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        if vol_open_want && !self.vol_open {
+            self.vol_open = true;
+        }
+        if self.vol_open && !mute_hovered {
+            let over_cluster = ui.ctx().input(|i| {
+                i.pointer.hover_pos().is_some_and(|pos| {
+                    let cluster = Rect::from_min_max(egui::pos2(mute_r.left() - 100.0, bar.top()), egui::pos2(mute_r.right(), bar.bottom()));
+                    cluster.contains(pos)
+                })
+            });
+            if !over_cluster && !ui.ctx().input(|i| i.pointer.any_down()) {
+                self.vol_open = false;
+            }
+        }
+        // Arrow keys while the pointer is on the volume cluster adjust it.
+        {
+            let (up, down) = ui.ctx().input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+            if (up || down) && (mute_hovered || self.vol_open) {
+                let d = if up { 0.05 } else { -0.05 };
+                self.apply_volume(self.volume + d);
+            }
+        }
         if mute_clicked {
             self.muted = !self.muted;
-            if let Some(p) = &mut self.player {
-                p.toggle_mute();
+            if self.muted {
+                self.volume = 0.0;
+            } else if self.volume <= 0.0 {
+                self.volume = 1.0;
             }
+            if let Some(p) = &mut self.player {
+                p.set_volume(self.volume);
+                p.set_muted(self.muted);
+            }
+            self.vol_open = true;
         }
         let total = st.duration.map(crate::video_player::fmt_time).unwrap_or_else(|| "-:--".into());
         let time = format!("{} / {}", crate::video_player::fmt_time(st.position), total);
@@ -670,7 +780,7 @@ impl TubePlayer {
         painter.galley(egui::pos2(at_x, bar.center().y - g.size().y / 2.0), g.clone(), Color32::WHITE);
         // Seek rail in what is left of the bar (7 px either side, like the
         // chat player's).
-        let rail = Rect::from_min_max(egui::pos2(at_x + g.size().x + 15.0, bar.center().y - 3.0), egui::pos2(bar.right() - 104.0, bar.center().y + 3.0));
+        let rail = Rect::from_min_max(egui::pos2(at_x + g.size().x + 15.0, bar.center().y - 3.0), egui::pos2(open_r.left() - 15.0, bar.center().y + 3.0));
         if rail.width() > 24.0 {
             let frac = match st.duration {
                 Some(d) if d > 0.0 => (st.position / d).clamp(0.0, 1.0) as f32,
@@ -698,7 +808,7 @@ impl TubePlayer {
             sr.on_hover_cursor(CursorIcon::PointingHand);
         }
         paint_btn(open_r, "\u{E8A7}", 15.0, open_hovered);
-        let mg = if self.muted { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
+        let mg = if self.muted || self.volume <= 0.0 { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
         paint_btn(mute_r, mg, 17.0, mute_hovered);
     }
 
