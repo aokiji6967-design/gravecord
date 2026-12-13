@@ -440,12 +440,15 @@ impl RustCord {
         let key = (m.id, idx);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(rect, rounding, Color32::BLACK);
+        // The poster stays under the web view too: the player is a window of
+        // its own and any frame it isn't showing (starting, or stopped while
+        // the page is still blank) would leave a black box instead.
+        if let Some(p) = &parts.poster {
+            super::paint_cover(ui, rect, p, Rounding::same(rounding));
+        }
         if self.embed_playing(key) {
             self.report_player(ui, key, rect);
             return;
-        }
-        if let Some(p) = &parts.poster {
-            super::paint_cover(ui, rect, p, Rounding::same(rounding));
         }
         let src = crate::embed_view::player_src(provider, &v.url);
         let (play, open) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), src.is_some(), e.url.is_some());

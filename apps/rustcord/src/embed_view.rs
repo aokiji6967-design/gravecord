@@ -294,7 +294,11 @@ impl EmbedView {
     pub fn hide(&mut self) {
         if self.visible {
             self.visible = false;
+            self.placed = None;
             let _ = self.view.set_visible(false);
+            // Off the box as well: a platform that ignores `set_visible` would
+            // otherwise leave the player's (black) page over the chat.
+            let _ = self.view.set_bounds(wry::Rect { position: PhysicalPosition::new(0, 0).into(), size: PhysicalSize::new(1, 1).into() });
         }
     }
 
