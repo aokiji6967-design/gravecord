@@ -660,7 +660,6 @@ mod gstreamer_backend {
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use gstreamer_video as gst_video;
-    use std::sync::mpsc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -790,17 +789,24 @@ mod gstreamer_backend {
         // The first frame shown after a seek tells the sound its position
         // through `Ctl.audio_seek`, as Windows' `sync_audio` does.
         let resync = Arc::new(AtomicBool::new(false));
-        // The picture sink's own end of stream, not the bus's: the sound
-        // output could end first.
-        let (eos_tx, eos_rx) = mpsc::channel::<()>();
 
         let decoder = gst::ElementFactory::make("uridecodebin")
             .property("uri", uri.as_str())
             .build()
             .map_err(|_| "no uridecodebin (is gst-plugins-base installed?)")?;
         let vconv = make_element("videoconvert")?;
+        let vscale = make_element("videoscale")?;
         let vfilter = {
-            let caps = gst_video::VideoCapsBuilder::new().format(gst_video::VideoFormat::Bgra).build();
+            // Scaled here, in GStreamer's own code, and never bigger than
+            // the player can show: the frame callback then only copies the
+            // picture it is handed. A heavy callback runs on the streaming
+            // thread, and a slow one backs the decoder up and starves the
+            // sound with it.
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", "BGRA")
+                .field("width", gst::IntRange::new(1, MAX_W as i32))
+                .field("height", gst::IntRange::new(1, MAX_H as i32))
+                .build();
             gst::ElementFactory::make("capsfilter")
                 .property("caps", &caps)
                 .build()
@@ -822,7 +828,7 @@ mod gstreamer_backend {
         let vsink = make_app_sink(
             3,
             {
-                let (shared, ctl, ctx, skip, resync, eos) = (shared.clone(), ctl.clone(), ctx.clone(), skip_until.clone(), resync.clone(), eos_tx.clone());
+                let (shared, ctl, ctx, skip, resync) = (shared.clone(), ctl.clone(), ctx.clone(), skip_until.clone(), resync.clone());
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         if ctl.stop.load(Ordering::Relaxed) {
@@ -862,9 +868,6 @@ mod gstreamer_backend {
                         ctx.request_repaint();
                         Ok(gst::FlowSuccess::Ok)
                     })
-                    .eos(move |_| {
-                        let _ = eos.send(());
-                    })
                     .build()
             },
         )?;
@@ -874,8 +877,8 @@ mod gstreamer_backend {
         // Every step says which call failed, so the player's message (and
         // the log) names it instead of the same five words for all of
         // them.
-        let parts: [&gst::Element; 5] = [&decoder, &vconv, &vfilter, vsink.upcast_ref(), &aconv];
-        let names = ["uridecodebin", "videoconvert", "picture filter", "picture sink", "audioconvert"];
+        let parts: [&gst::Element; 6] = [&decoder, &vconv, &vscale, &vfilter, vsink.upcast_ref(), &aconv];
+        let names = ["uridecodebin", "videoconvert", "videoscale", "picture filter", "picture sink", "audioconvert"];
         for (name, el) in names.iter().zip(parts) {
             pipeline
                 .add(el)
@@ -886,8 +889,10 @@ mod gstreamer_backend {
                 .add(sink)
                 .map_err(|_| "couldn't assemble the pipeline: add failed: sound output".to_string())?;
         }
-        vconv.link(&vfilter)
-            .map_err(|_| "couldn't assemble the pipeline: link failed: videoconvert -> picture filter".to_string())?;
+        vconv.link(&vscale)
+            .map_err(|_| "couldn't assemble the pipeline: link failed: videoconvert -> videoscale".to_string())?;
+        vscale.link(&vfilter)
+            .map_err(|_| "couldn't assemble the pipeline: link failed: videoscale -> picture filter".to_string())?;
         vfilter.link(&vsink)
             .map_err(|_| "couldn't assemble the pipeline: link failed: picture filter -> picture sink".to_string())?;
         if let Some(sink) = &asink {
@@ -971,15 +976,17 @@ mod gstreamer_backend {
                 }
             }
             if let Some(msg) = bus.timed_pop(gst::ClockTime::from_seconds_f64(POLL)) {
-                if let gst::MessageView::Error(e) = msg.view() {
-                    // (Without the address: attachment links are signed.)
-                    return Err(e.error().message().replace(source, "the address"));
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        // (Without the address: attachment links are signed.)
+                        return Err(e.error().message().replace(source, "the address"));
+                    }
+                    // The end: the bus only says so once every sink is done,
+                    // so the sound the audio output still holds is played
+                    // out instead of being cut off with the last frame.
+                    gst::MessageView::Eos(_) => return Ok(()),
+                    _ => {}
                 }
-            }
-            // The picture's own end (the sound output ends by itself; the
-            // pipeline is torn down on the way out).
-            if eos_rx.try_recv().is_ok() {
-                return Ok(());
             }
             if !shared.lock().map(|s| s.started).unwrap_or(true) && started_at.elapsed() > START_TIMEOUT {
                 return Err("couldn't open the stream".into());
