@@ -9,16 +9,20 @@
 //! chat.
 //!
 //! On Linux GStreamer plays the part of Media Foundation: one pipeline
-//! streams the same address and decodes both tracks, and its sinks wait on
-//! the pipeline clock, so frames arrive at their playing time and the sound
-//! queue is fed exactly as Windows feeds it (see `gstreamer_backend`).
+//! streams the same address, decodes both tracks and sends the sound to the
+//! system's own audio output, so picture and sound hang off a single clock
+//! and the device's latency is part of it (see `gstreamer_backend`).
 //!
 //! One video plays at a time, like Discord.
 
 use crate::audio::AudioPlayer;
 use eframe::egui::{self, ColorImage};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+#[cfg(any(windows, test))]
+use std::sync::mpsc::sync_channel;
+#[cfg(windows)]
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +30,9 @@ use std::time::{Duration, Instant};
 const MAX_W: usize = 1280;
 const MAX_H: usize = 720;
 /// Decoded sound waiting to be played: this many blocks at most (~0.5 s).
+/// (Windows' decoder thread fills this queue; on Linux GStreamer's audio
+/// sink plays the sound itself.)
+#[cfg(windows)]
 const AUDIO_QUEUE: usize = 24;
 /// How far the sound may be from the picture (seconds) before it is put back in step.
 const SYNC_SLACK: f64 = 0.15;
@@ -52,6 +59,8 @@ struct Shared {
 struct Ctl {
     stop: AtomicBool,
     paused: AtomicBool,
+    /// The player's mute button: the Linux pipeline's sound output follows it.
+    muted: AtomicBool,
     /// Position (seconds) the picture should jump to.
     seek: Mutex<Option<f64>>,
     /// Bumped on every seek: sound decoded for an older position is dropped.
@@ -261,6 +270,8 @@ impl VideoPlayer {
 
     /// Once a frame: show the newest picture and keep the sound in step.
     pub fn pump(&mut self, ctx: &egui::Context, audio: &mut AudioPlayer) {
+        // The Linux pipeline owns the sound; it only needs the button.
+        self.ctl.muted.store(self.muted, Ordering::Relaxed);
         let (frame, sound, started, finished) = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.frame.take(), s.audio.take(), s.started, s.finished)
@@ -356,6 +367,7 @@ impl VideoPlayer {
 
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        self.ctl.muted.store(self.muted, Ordering::Relaxed);
         if let Some(s) = &self.sink {
             s.set_volume(if self.muted { 0.0 } else { 1.0 });
         }
@@ -515,9 +527,9 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
 }
 
 /// The sound has no thread of its own on Linux: the pipeline `play_once`
-/// builds decodes both tracks, and its audio sink feeds the very queue
-/// Windows' thread feeds, in step with the same clock. What is worth doing
-/// ahead of that is loading GStreamer itself, off the UI thread.
+/// builds plays it through the system's audio output, on the same clock as
+/// the picture. What is worth doing ahead of that is loading GStreamer
+/// itself, off the UI thread.
 #[cfg(target_os = "linux")]
 fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {
     if let Err(e) = gstreamer_backend::init() {
@@ -619,27 +631,30 @@ fn play_once(_: &str, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -
     Err(crate::i18n::tr("Videos play on Windows only for now.").into())
 }
 
-/// The Linux video backend: one GStreamer pipeline per play, decoding and
-/// pacing both branches against its own clock.
+/// The Linux video backend: one GStreamer pipeline per play, with the
+/// picture and the sound on the same clock.
 ///
 /// `uridecodebin` streams the address (its http sources do the range
 /// requests a seek needs) and plugs a decoder for each track it finds.
-/// The picture comes out as `BGRA` frames and the sound as interleaved
-/// `F32` blocks; both go to appsinks with `sync=true`, which holds every
-/// buffer until the pipeline clock reaches its timestamp (the equivalent
-/// of the clock cell Windows paces frames by). The frame callback stores a
-/// swizzled `ColorImage` and a fresh (wall, video) clock into `Shared`
-/// and `Ctl` just as Windows' `on_frame` does, and the audio callback
-/// feeds blocks to the same `Shared.audio` queue Windows' `on_format` /
-/// `on_chunk` pair fills, so the audio output, the seek generations and
-/// the progress bar all work unchanged.
+/// The sound goes to the system's own audio sink through `audioconvert`:
+/// the sink is what the pipeline's clock is set by, it reports the device's
+/// latency back to the pipeline, and pause / seek / an end of stream all
+/// apply to it the same way they apply to the picture. The picture comes
+/// out as `BGRA` frames to an appsink with `sync=true`, which holds every
+/// frame until the clock reaches its timestamp, so it is shown when the
+/// sound that belongs with it is heard.
+///
+/// (Doing the pacing by hand — an appsink for the sound, a queue, and a
+/// second clock in the app — meant two clocks for one video: the sound was
+/// late or early by the output's own buffer, and a full queue blocked the
+/// decoder that also feeds the picture.)
 ///
 /// Stop, pause and seek are read from `Ctl` by this thread, which owns the
 /// pipeline; a `Drop` guard drives it to NULL on every exit path, joining
 /// the streaming threads, so nothing outlives a stopped video.
 #[cfg(target_os = "linux")]
 mod gstreamer_backend {
-    use super::{Block, Ctl, Shared, AUDIO_QUEUE, MAX_H, MAX_W};
+    use super::{Ctl, Shared, MAX_H, MAX_W};
     use eframe::egui::{self, ColorImage};
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -681,6 +696,34 @@ mod gstreamer_backend {
             .map_err(|_| format!("no {factory} (is gst-plugins-base installed?)"))
     }
 
+    /// The system's own sound output, if there is one. `pulsesink` speaks
+    /// to PulseAudio (and to PipeWire through its `pipewire-pulse`),
+    /// `pipewiresink` to PipeWire directly, `alsasink` to plain ALSA;
+    /// `autoaudiosink` asks the desktop. Each is tried on its own first,
+    /// because a sink whose device can't be opened (no sound server, no
+    /// card) would fail the whole pipeline: then the video plays without
+    /// sound, as it does on Windows without an output.
+    fn audio_sink() -> Option<gst::Element> {
+        for factory in ["pulsesink", "pipewiresink", "alsasink", "autoaudiosink"] {
+            let Ok(sink) = gst::ElementFactory::make(factory).build() else { continue };
+            if sink.set_state(gst::State::Playing).is_ok() {
+                let _ = sink.set_state(gst::State::Null);
+                return Some(sink);
+            }
+            let _ = sink.set_state(gst::State::Null);
+        }
+        None
+    }
+
+    /// Mute (or unmute) without touching the clock: the sink's own switch.
+    fn set_muted(sink: &gst::Element, muted: bool) {
+        if sink.find_property("mute").is_some() {
+            sink.set_property("mute", muted);
+        } else if sink.find_property("volume").is_some() {
+            sink.set_property("volume", if muted { 0.0 } else { 1.0 });
+        }
+    }
+
     /// An appsink handing its samples to `callbacks` as they come due:
     /// synced to the pipeline clock, never dropping, a few buffers deep
     /// so a late pick-up by the app never stalls the decoder.
@@ -693,18 +736,6 @@ mod gstreamer_backend {
         sink.set_sync(true);
         sink.set_callbacks(callbacks);
         Ok(sink)
-    }
-
-    /// Interleaved native-endian floats, from an `F32LE` / `F32BE`
-    /// buffer's bytes (the map's memory can't be assumed aligned, so no
-    /// casting).
-    fn as_f32(bytes: &[u8]) -> Vec<f32> {
-        let mut out = Vec::with_capacity(bytes.len() / 4);
-        for c in bytes.chunks_exact(4) {
-            let Ok(b) = <[u8; 4]>::try_from(c) else { continue };
-            out.push(f32::from_ne_bytes(b));
-        }
-        out
     }
 
     /// One BGRA frame from videoconvert, as the same picture the Windows
@@ -728,9 +759,9 @@ mod gstreamer_backend {
         Some(crate::video::scale_within(w, h, px, MAX_W, MAX_H))
     }
 
-    /// Lets go of the pipeline for good: the sink callbacks wait on
-    /// `leaving` before sleeping for a full sound queue, and the state
-    /// change to NULL joins their streaming threads and closes the stream.
+    /// Lets go of the pipeline for good: the state change to NULL joins
+    /// the streaming threads, stops the sound output and closes the
+    /// stream.
     /// Dropped on every way out of `play_once`, so a stopped video leaves
     /// nothing behind: no thread, no socket, no decoder.
     struct PipelineGuard<'a> {
@@ -751,7 +782,7 @@ mod gstreamer_backend {
     pub fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
         init()?;
         let uri = to_uri(source)?;
-        // Set on the way out: callbacks sleeping on a full queue must let go.
+        // Set on the way out, before the pipeline goes to NULL.
         let leaving = Arc::new(AtomicBool::new(false));
         // Frames with an earlier pts than this are decoded but not shown
         // (the first ones past a seek's keyframe), as on Windows.
@@ -759,11 +790,8 @@ mod gstreamer_backend {
         // The first frame shown after a seek tells the sound its position
         // through `Ctl.audio_seek`, as Windows' `sync_audio` does.
         let resync = Arc::new(AtomicBool::new(false));
-        // The sound queue, the one the audio output drains.
-        let (tx, rx) = mpsc::sync_channel::<Block>(AUDIO_QUEUE);
-        let tx = Arc::new(Mutex::new(Some(tx)));
-        // The video sink's own end of stream, not the bus's: the pipeline
-        // has two branches, and either of them could end first.
+        // The picture sink's own end of stream, not the bus's: the sound
+        // output could end first.
         let (eos_tx, eos_rx) = mpsc::channel::<()>();
 
         let decoder = gst::ElementFactory::make("uridecodebin")
@@ -779,22 +807,14 @@ mod gstreamer_backend {
                 .map_err(|_| "couldn't build the picture filter")?
         };
         let aconv = make_element("audioconvert")?;
-        let afilter = {
-            // The format name has to carry the byte order (`F32LE` /
-            // `F32BE`, the same order `as_f32` reads): GStreamer has no
-            // bare `F32`, so a filter asking for one never links and the
-            // pipeline was reported as unassemblable whenever the file
-            // had a sound track.
-            let format = if cfg!(target_endian = "little") { "F32LE" } else { "F32BE" };
-            let caps = gst::Caps::builder("audio/x-raw")
-                .field("format", format)
-                .field("layout", "interleaved")
-                .build();
-            gst::ElementFactory::make("capsfilter")
-                .property("caps", &caps)
-                .build()
-                .map_err(|_| "couldn't build the sound filter")?
-        };
+        // The sound goes to the system's output, and GStreamer's clock goes
+        // with it: the sink reports the device's latency to the pipeline
+        // and is paced by the same clock as the picture, so the two stay
+        // together without the app timing anything.
+        let asink = audio_sink();
+        if let Some(sink) = &asink {
+            set_muted(sink, ctl.muted.load(Ordering::Relaxed));
+        }
 
         // The picture: exactly the fields the Windows `on_frame` fills.
         // No waiting is done here: `sync=true` delivers every frame at
@@ -826,8 +846,9 @@ mod gstreamer_backend {
                                 *a = Some((secs, ctl.audio_gen.load(Ordering::Relaxed)));
                             }
                         }
-                        // The clock cell the sound follows: kept alive
-                        // while the picture runs, `None` while it doesn't.
+                        // The clock cell the Windows sound output follows:
+                        // kept alive while the picture runs, `None` while
+                        // it doesn't.
                         let clock = ctl.clock.lock().ok().and_then(|c| *c).unwrap_or((Instant::now(), secs));
                         if let Ok(mut c) = ctl.clock.lock() {
                             *c = (!ctl.paused.load(Ordering::Relaxed)).then_some(clock);
@@ -848,119 +869,44 @@ mod gstreamer_backend {
             },
         )?;
 
-        // The sound: Windows' `on_format` + `on_chunk` + `send`, in a
-        // callback instead of a thread; blocks carry (generation, the
-        // buffer's pts in seconds, samples) for the audio output's own
-        // step-keeping.
-        let asink = make_app_sink(
-            8,
-            {
-                let (shared, ctl, leaving, tx, tx_eos) = (shared.clone(), ctl.clone(), leaving.clone(), tx.clone(), tx.clone());
-                let mut rx = Some(rx);
-                let mut done = false;
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        if done || ctl.stop.load(Ordering::Relaxed) || leaving.load(Ordering::Relaxed) {
-                            return Ok(gst::FlowSuccess::Ok);
-                        }
-                        let Ok(sample) = sink.pull_sample() else { return Ok(gst::FlowSuccess::Ok) };
-                        let Some(buf) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
-                        let Some(ts) = buf.pts().or_else(|| buf.dts()) else { return Ok(gst::FlowSuccess::Ok) };
-                        let Some(st) = sample.caps().and_then(|c| c.structure(0)) else { return Ok(gst::FlowSuccess::Ok) };
-                        let (Ok(channels), Ok(rate)) = (st.get::<i32>("channels"), st.get::<i32>("rate")) else {
-                            done = true;
-                            return Ok(gst::FlowSuccess::Ok);
-                        };
-                        let (Ok(channels), Ok(rate)) = (u16::try_from(channels), u32::try_from(rate)) else {
-                            done = true;
-                            return Ok(gst::FlowSuccess::Ok);
-                        };
-                        if channels == 0 || rate == 0 {
-                            done = true;
-                            return Ok(gst::FlowSuccess::Ok);
-                        }
-                        // The format is known: the queue goes to the audio
-                        // output, once (Windows' `on_format`).
-                        if let Some(rx) = rx.take() {
-                            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            s.audio = Some((channels, rate, rx));
-                        }
-                        let Ok(map) = buf.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
-                        let pcm = as_f32(map.as_slice());
-                        if pcm.is_empty() {
-                            return Ok(gst::FlowSuccess::Ok);
-                        }
-                        let Some(sender) = tx.lock().ok().and_then(|t| t.clone()) else {
-                            done = true;
-                            return Ok(gst::FlowSuccess::Ok);
-                        };
-                        // Windows' `send`: room without blocking for good,
-                        // so stop / seek / teardown stay prompt.
-                        let mut block = (ctl.audio_gen.load(Ordering::Relaxed), ts.seconds_f64(), pcm);
-                        loop {
-                            if ctl.stop.load(Ordering::Relaxed) || leaving.load(Ordering::Relaxed) {
-                                return Ok(gst::FlowSuccess::Ok);
-                            }
-                            match sender.try_send(block) {
-                                Ok(()) => break,
-                                Err(mpsc::TrySendError::Full(b)) => {
-                                    // A seek is waiting: this block is stale anyway.
-                                    if ctl.audio_seek.lock().map(|s| s.is_some()).unwrap_or(false) || ctl.seek.lock().map(|s| s.is_some()).unwrap_or(false) {
-                                        break;
-                                    }
-                                    block = b;
-                                    std::thread::sleep(Duration::from_millis(10));
-                                }
-                                Err(mpsc::TrySendError::Disconnected(_)) => {
-                                    done = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .eos(move |_| {
-                        // The track ended: close the queue, so the audio
-                        // output finishes the blocks it is holding.
-                        if let Ok(mut t) = tx_eos.lock() {
-                            *t = None;
-                        }
-                    })
-                    .build()
-            },
-        )?;
 
         let pipeline = gst::Pipeline::with_name("rustcord-video");
         // Every step says which call failed, so the player's message (and
         // the log) names it instead of the same five words for all of
         // them.
-        let parts: [&gst::Element; 7] = [&decoder, &vconv, &vfilter, vsink.upcast_ref(), &aconv, &afilter, asink.upcast_ref()];
-        let names = ["uridecodebin", "videoconvert", "picture filter", "picture sink", "audioconvert", "sound filter", "sound sink"];
+        let parts: [&gst::Element; 5] = [&decoder, &vconv, &vfilter, vsink.upcast_ref(), &aconv];
+        let names = ["uridecodebin", "videoconvert", "picture filter", "picture sink", "audioconvert"];
         for (name, el) in names.iter().zip(parts) {
             pipeline
                 .add(el)
                 .map_err(|_| format!("couldn't assemble the pipeline: add failed: {name}"))?;
         }
+        if let Some(sink) = &asink {
+            pipeline
+                .add(sink)
+                .map_err(|_| "couldn't assemble the pipeline: add failed: sound output".to_string())?;
+        }
         vconv.link(&vfilter)
             .map_err(|_| "couldn't assemble the pipeline: link failed: videoconvert -> picture filter".to_string())?;
         vfilter.link(&vsink)
             .map_err(|_| "couldn't assemble the pipeline: link failed: picture filter -> picture sink".to_string())?;
-        aconv.link(&afilter)
-            .map_err(|_| "couldn't assemble the pipeline: link failed: audioconvert -> sound filter".to_string())?;
-        afilter.link(&asink)
-            .map_err(|_| "couldn't assemble the pipeline: link failed: sound filter -> sound sink".to_string())?;
+        if let Some(sink) = &asink {
+            aconv.link(sink)
+                .map_err(|_| "couldn't assemble the pipeline: link failed: audioconvert -> sound output".to_string())?;
+        }
 
         // The tracks appear as the file is probed: the picture to the BGRA
-        // branch, the sound to the F32 branch, anything else (subtitles)
-        // left unlinked. Linking a pad syncs its state with the decoder's.
+        // branch, the sound to the audio output (or nowhere, when there is
+        // no device to play it), anything else (subtitles) left unlinked.
+        // Linking a pad syncs its state with the decoder's.
         decoder.connect_pad_added({
-            let (vconv, aconv) = (vconv.clone(), aconv.clone());
+            let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), asink.is_some());
             move |_, pad| {
                 let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
                 let Some(name) = caps.structure(0).map(|s| s.name().to_string()) else { return };
                 let head = if name.starts_with("video/") {
                     &vconv
-                } else if name.starts_with("audio/") {
+                } else if name.starts_with("audio/") && has_audio {
                     &aconv
                 } else {
                     return;
@@ -980,10 +926,19 @@ mod gstreamer_backend {
 
         let started_at = Instant::now();
         let mut paused_now = false;
+        let mut muted_now = ctl.muted.load(Ordering::Relaxed);
         let mut have_duration = false;
         loop {
             if ctl.stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            // The player's mute button, without touching the clock.
+            let want_muted = ctl.muted.load(Ordering::Relaxed);
+            if want_muted != muted_now {
+                muted_now = want_muted;
+                if let Some(sink) = &asink {
+                    set_muted(sink, muted_now);
+                }
             }
             // Pause / resume move the whole pipeline: no frames are
             // delivered and the clock stops with them (Windows holds its
@@ -1021,8 +976,8 @@ mod gstreamer_backend {
                     return Err(e.error().message().replace(source, "the address"));
                 }
             }
-            // The picture's own end (the sound may have one of its own,
-            // which only closes its queue).
+            // The picture's own end (the sound output ends by itself; the
+            // pipeline is torn down on the way out).
             if eos_rx.try_recv().is_ok() {
                 return Ok(());
             }
