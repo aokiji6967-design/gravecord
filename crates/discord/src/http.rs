@@ -876,10 +876,20 @@ impl Http {
     /// Move someone into a voice channel, or disconnect them (`channel` None).
     /// `user` None is yourself (`@me`): Discord checks Move Members for
     /// anyone else, and the caller decides whether to offer that.
+    /// Move a member between voice channels (`channel: None` disconnects
+    /// them), or move yourself (`user: None`).
+    ///
+    /// Discord uses two different routes, and the wrong one is what answers
+    /// `404 Unknown Voice State` (10065) even though the member is in voice:
+    /// your own state is `voice-states/@me`, but somebody else's is their
+    /// *guild member* record, with `channel_id` — `voice-states/{user}`
+    /// exists only to suppress a speaker in a stage channel.
     pub async fn voice_state_update(&self, guild: Id, user: Option<Id>, channel: Option<Id>) -> Result<()> {
-        let who = user.map_or_else(|| "@me".to_string(), |u| u.to_string());
-        self.request(Method::PATCH, &format!("/guilds/{guild}/voice-states/{who}"), Some(json!({ "channel_id": channel })))
-            .await?;
+        let (path, body) = match user {
+            Some(u) => (format!("/guilds/{guild}/members/{u}"), json!({ "channel_id": channel })),
+            None => (format!("/guilds/{guild}/voice-states/@me"), json!({ "channel_id": channel })),
+        };
+        self.request(Method::PATCH, &path, Some(body)).await?;
         Ok(())
     }
 

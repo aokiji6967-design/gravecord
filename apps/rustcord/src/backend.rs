@@ -123,8 +123,10 @@ pub enum Command {
     /// voice channel: op 4.
     VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool },
     /// Move someone into a voice channel, or disconnect them (`channel`
-    /// None), with `PATCH /guilds/{guild}/voice-states/{user}`. `user` None
-    /// is yourself (`@me`); Discord checks Move Members for anyone else.
+    /// None), with `PATCH /guilds/{guild}/members/{user}` and `channel_id`
+    /// (`voice-states/{user}` only suppresses stage speakers and answers
+    /// 404 "Unknown Voice State" for everyone else). `user` None is
+    /// yourself, `@me`; Discord checks Move Members for anyone else.
     VoiceMove { guild: Id, user: Option<Id>, channel: Option<Id> },
     /// Both halves of the voice credentials arrived: start the call.
     /// `gen` tags the call's events, so a replaced call's late events are ignored.
