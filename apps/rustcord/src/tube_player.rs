@@ -18,7 +18,7 @@
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Rect, Sense};
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, Duration};
 
@@ -176,9 +176,9 @@ fn cache_put(watch: &str, out: &TubeOutcome) {
 /// publishes the outcome to all of them and drops the entry; the
 /// result is in the cache before anyone is told, so a caller arriving
 /// mid-publish takes the cache path instead of starting over.
-static INFLIGHT: OnceLock<Mutex<HashMap<String, Vec<Sender<TubeOutcome>>>>> = OnceLock::new();
+static INFLIGHT: OnceLock<Mutex<HashMap<String, Vec<SyncSender<TubeOutcome>>>>> = OnceLock::new();
 
-fn inflight() -> &'static Mutex<HashMap<String, Vec<Sender<TubeOutcome>>>> {
+fn inflight() -> &'static Mutex<HashMap<String, Vec<SyncSender<TubeOutcome>>>> {
     INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -195,7 +195,7 @@ fn publish(watch: &str, out: TubeOutcome) {
 /// Make sure `watch` is being resolved, starting the one shared run
 /// when nobody is on it yet. `tx` (when given) receives the outcome
 /// like every other waiter.
-fn ensure_resolve(watch: &str, tx: Option<Sender<TubeOutcome>>) {
+fn ensure_resolve(watch: &str, tx: Option<SyncSender<TubeOutcome>>) {
     if let Some(c) = cache_get(watch) {
         if let Some(tx) = tx {
             let _ = tx.send(c.into_outcome());
