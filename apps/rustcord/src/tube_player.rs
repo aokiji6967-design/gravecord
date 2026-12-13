@@ -379,13 +379,20 @@ fn urls_outcome(urls: &[String]) -> TubeOutcome {
     }
 }
 
-/// Ask yt-dlp for the stream addresses of `watch`. Two passes race
-/// (the fast no-JS one and the full one behind it): timings vary a
-/// lot per video — some are 3 s no-JS vs 6 s full, others 13 s vs
-/// 8 s — so the wall clock should be the faster of the two, not a
-/// fixed order (a fast pass that hangs/fails also no longer wastes
-/// its whole run before the full one starts). The loser is killed
-/// the moment the winner lands; addresses are identical in kind
+/// Ask yt-dlp for the stream addresses of `watch`. Three passes race
+/// (the `android_vr` client, the fast no-JS one, and the full one
+/// behind it): timings vary a lot per video — some are 3 s no-JS vs
+/// 6 s full, others 13 s vs 8 s — so the wall clock should be the
+/// faster of the passes, not a fixed order (a slow pass that
+/// hangs/fails also never wastes its whole run before another pass
+/// starts). The
+/// `android_vr` lane is the fastest on most videos (~2.5 s measured
+/// vs 3.3-4.5 s no-JS) because it skips the JS-runtime page load the
+/// full pass needs, while still signing its stream addresses through
+/// yt-dlp itself — the raw signed addresses YouTube hands a bare
+/// Innertube request are rejected (403) when fetched, so those can
+/// never be raced in directly. The loser is killed the moment the
+/// winner lands; addresses are identical in kind
 /// (muxed, or a demuxed pair), only the pass differs. Runs on its
 /// own thread; failures come back as data, never panics.
 fn resolve(watch: &str) -> TubeOutcome {
@@ -397,13 +404,24 @@ fn resolve(watch: &str) -> TubeOutcome {
     // H.264 is preferred within the pair: it decodes everywhere, while
     // AV1 (the other 720p mp4s) needs a decoder some installs lack.
     let format = "best[height<=720][ext=mp4]/bestvideo[height<=720][ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best";
-    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let (tx, rx) = std::sync::mpsc::sync_channel(3);
     let mut kids: Vec<std::process::Child> = Vec::new();
     let mut spawned = 0usize;
-    for fast in [true, false] {
+    // Each pass is tagged with the label logged when it wins: the
+    // `android_vr` client lane first (fastest on most videos), then
+    // the no-JS pass, then the full pass, which understands every
+    // video the others refuse.
+    let passes: [(&'static str, Option<&'static str>); 3] = [
+        ("android-vr client", Some("android_vr")),
+        ("no-js fast pass", None),
+        ("full pass", None),
+    ];
+    for (label, client) in passes {
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(["--no-playlist", "--no-warnings", "--socket-timeout", "15"]);
-        if fast {
+        if let Some(c) = client {
+            cmd.args(["--extractor-args", &format!("youtube:player_client={c}")]);
+        } else if label == "no-js fast pass" {
             cmd.arg("--no-js-runtimes");
         }
         cmd.args(["-g", "-f", format, "--", watch])
@@ -428,7 +446,7 @@ fn resolve(watch: &str) -> TubeOutcome {
                         let etext = String::from_utf8_lossy(&ebuf);
                         let line = etext.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
                         let refusal = (!line.is_empty()).then(|| format!("yt-dlp: {}", line.chars().take(160).collect::<String>()));
-                        let _ = tx2.send((fast, urls, refusal));
+                        let _ = tx2.send((label, urls, refusal));
                     });
                 }
                 kids.push(child);
@@ -440,21 +458,21 @@ fn resolve(watch: &str) -> TubeOutcome {
         }
     }
     drop(tx);
-    let mut refusals: Vec<(bool, Option<String>)> = Vec::new();
+    let mut refusals: Vec<(&'static str, Option<String>)> = Vec::new();
     let mut done_passes = 0usize;
     // First non-empty answer wins; empty/refused passes are noted but
-    // never block the other one.
+    // never block the others.
     let winner = loop {
         if done_passes >= spawned {
             break None;
         }
         match rx.recv() {
-            Ok((fast, urls, refusal)) => {
+            Ok((label, urls, refusal)) => {
                 done_passes += 1;
                 if !urls.is_empty() {
-                    break Some((fast, urls));
+                    break Some((label, urls));
                 }
-                refusals.push((fast, refusal));
+                refusals.push((label, refusal));
             }
             Err(_) => break None,
         }
@@ -464,17 +482,17 @@ fn resolve(watch: &str) -> TubeOutcome {
         let _ = k.wait();
     }
     match winner {
-        Some((fast, urls)) => {
+        Some((label, urls)) => {
             let out = urls_outcome(&urls);
-            log::info!("tube player: resolved {watch} in {} ms{}", t0.elapsed().as_millis(), if fast { " (no-js fast pass)" } else { " (full pass)" });
+            log::info!("tube player: resolved {watch} in {} ms ({label})", t0.elapsed().as_millis());
             cache_put(watch, &out);
             out
         }
         None => {
-            // Both refused/empty: the full pass's refusal is the honest
-            // one (the fast pass refuses some videos outright); fall
-            // back to either refusal, then the generic message.
-            let msg = refusals.iter().find(|(f, _)| !*f).and_then(|(_, m)| m.clone())
+            // Every pass refused/empty: the full pass's refusal is the
+            // honest one (the fast passes refuse some videos outright);
+            // fall back to any refusal, then the generic message.
+            let msg = refusals.iter().find(|(l, _)| *l == "full pass").and_then(|(_, m)| m.clone())
                 .or_else(|| refusals.iter().find_map(|(_, m)| m.clone()))
                 .unwrap_or_else(|| crate::i18n::tr("yt-dlp found no streams for this video.").to_string());
             log::info!("tube player: yt-dlp refused {watch} ({msg:?})");
