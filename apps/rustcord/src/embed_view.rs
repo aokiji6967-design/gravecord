@@ -41,6 +41,8 @@ pub enum Event {
     Fullscreen(bool),
     /// A link the player wanted to open in a new window.
     Open(String),
+    /// The wrapper page finished loading.
+    Loaded,
 }
 
 pub struct EmbedView {
@@ -60,6 +62,11 @@ pub struct EmbedView {
     events: Receiver<Event>,
     pub fullscreen: bool,
     visible: bool,
+    /// Whether the current page has finished loading. The webview stays
+    /// hidden until then, so the poster's picture shows instead of the
+    /// (black) page that is still loading.
+    loaded: bool,
+    load_started: Instant,
     /// Last bounds + visible region applied (to skip no-op updates).
     placed: Option<([i32; 4], Option<[i32; 4]>)>,
 }
@@ -111,6 +118,25 @@ pub fn is_web(url: &str) -> bool {
 /// page's own address and nothing else, so a look-alike can't pass.
 fn is_our_page(base: &str, url: &str) -> bool {
     url == "about:blank" || url == base || url.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))
+}
+
+/// May `url` load in the player webview at all? Our wrapper page, and the
+/// known providers' players as the wrapper's iframe — nothing else. wry's
+/// navigation handler is told only the address, never whether this is the
+/// main frame, so letting just our page through would cancel the iframe
+/// itself and leave the wrapper's black page over the chat forever. A
+/// player address as the top-level document would still only show that
+/// player, with popups and downloads refused as before.
+fn allowed_navigation(base: &str, url: &str) -> bool {
+    if is_our_page(base, url) {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(url) else { return false };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    PLAYERS.contains(&host.as_str()) || host == "open.spotify.com" || host == "embed.music.apple.com"
 }
 
 /// Is `url` from the wrapper page's own origin? For what the page reports
@@ -198,6 +224,8 @@ impl EmbedView {
         let mut context = Box::new(WebContext::new(dir));
         let nav = url.clone();
         let gate = url.clone();
+        let load_gate = url.clone();
+        let send_load = send.clone();
         let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(&url)
             .with_autoplay(true)
@@ -207,8 +235,15 @@ impl EmbedView {
             .with_visible(false)
             .with_focused(false)
             .with_background_color((bg.r(), bg.g(), bg.b(), 255))
-            // Only the wrapper page may be the top-level document.
-            .with_navigation_handler(move |url| is_our_page(&nav, &url))
+            // Only the wrapper page may be the top-level document, and the
+            // provider's player may load as its iframe (see
+            // `allowed_navigation`).
+            .with_navigation_handler(move |url| allowed_navigation(&nav, &url))
+            .with_on_page_load_handler(move |event, url| {
+                if matches!(event, wry::PageLoadEvent::Finished) && is_our_page(&load_gate, &url) {
+                    drop(send_load.try_send(Event::Loaded));
+                }
+            })
             .with_new_window_req_handler(move |url, _| {
                 if is_web(&url) {
                     let _ = send_popup.try_send(Event::Open(url));
@@ -228,7 +263,7 @@ impl EmbedView {
             })
             .with_bounds(wry::Rect { position: PhysicalPosition::new(b[0], b[1]).into(), size: PhysicalSize::new(b[2].max(1) as u32, b[3].max(1) as u32).into() });
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
-        Ok(Self { view, _context: context, html, url, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
+        Ok(Self { view, _context: context, html, url, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, loaded: false, load_started: Instant::now(), placed: None })
     }
 
     /// A hidden webview on the blank page, made ahead of a likely click.
@@ -276,6 +311,11 @@ impl EmbedView {
         *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html;
         self.loads += 1;
         self.fullscreen = false;
+        self.loaded = false;
+        self.load_started = Instant::now();
+        // Hide while the new page loads: the old (black) page staying up
+        // would cover the embed's poster until the player paints.
+        self.hide();
         let _ = self.view.load_url(&format!("{}?n={}", self.url, self.loads));
     }
 
@@ -283,9 +323,16 @@ impl EmbedView {
     pub fn poll(&mut self) -> Vec<Event> {
         let events: Vec<Event> = self.events.try_iter().collect();
         for e in &events {
-            if let Event::Fullscreen(on) = e {
-                self.fullscreen = *on && self.playing.is_some();
-                self.placed = None;
+            match e {
+                Event::Fullscreen(on) => {
+                    self.fullscreen = *on && self.playing.is_some();
+                    self.placed = None;
+                }
+                Event::Loaded => {
+                    self.loaded = true;
+                    self.placed = None;
+                }
+                Event::Open(_) => {}
             }
         }
         events
@@ -333,6 +380,15 @@ impl EmbedView {
         }
         self.placed = Some((bounds, region));
         if !self.visible {
+            // Show the page only once it has loaded: before that it is the
+            // wrapper's black background (or the previous page), and the
+            // poster's picture under it is what should be seen. A page that
+            // never reports done still shows after a few seconds rather
+            // than never.
+            if !self.loaded && self.load_started.elapsed() <= Duration::from_secs(3) {
+                return;
+            }
+            self.loaded = true;
             self.visible = true;
             let _ = self.view.set_visible(true);
         }
@@ -493,6 +549,34 @@ mod tests {
             "rustcord://localhost/",
         ] {
             assert!(!is_our_page(base, other), "{other}");
+        }
+    }
+
+    #[test]
+    fn provider_players_may_load_as_the_iframe() {
+        let base = "http://127.0.0.1:45123/";
+        // Our own page, as before.
+        assert!(allowed_navigation(base, base) && allowed_navigation(base, "about:blank"));
+        // The provider players the wrapper frames (and Spotify/Apple, whose
+        // addresses don't go through `player_src`).
+        for ok in [
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1",
+            "https://youtube.com/embed/x",
+            "https://www.youtube-nocookie.com/embed/x",
+            "https://player.twitch.tv/?channel=x&parent=127.0.0.1",
+            "https://open.spotify.com/embed/track/abc",
+            "https://embed.music.apple.com/us/album/x",
+        ] {
+            assert!(allowed_navigation(base, ok), "{ok}");
+        }
+        for no in [
+            "https://example.com/embed/x",
+            "https://www.youtube.com.example.com/embed/x",
+            "https://www.youtube.com@evil.com/embed/x",
+            "http://www.youtube.com/embed/x",
+            "https://player.twitch.tv.evil.com/",
+        ] {
+            assert!(!allowed_navigation(base, no), "{no}");
         }
     }
 

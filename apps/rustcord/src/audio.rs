@@ -243,12 +243,30 @@ impl AudioPlayer {
 
         let output = self.output.as_ref().expect("output initialised");
 
-        let decoder = decode(bytes).map_err(|e| crate::i18n::trf("Can't play this file: {e}", &[("e", &e)]))?;
-        let duration = decoder.total_duration();
+        // Ogg Opus (rodio/Symphonia has no Opus decoder): the calls' libopus
+        // decodes the whole file, as it already does for soundboard sounds.
+        // Without this every `.ogg` attachment was refused.
+        let (source, duration): (Box<dyn Source + Send>, Option<Duration>) = match decode(bytes.clone()) {
+            Ok(decoder) => {
+                let duration = decoder.total_duration();
+                (Box::new(decoder), duration)
+            }
+            Err(e) => match voice::decode_ogg_opus(&bytes) {
+                Some((channels, pcm)) => {
+                    let (Some(ch), Some(rate)) = (std::num::NonZero::new(channels), std::num::NonZero::new(48_000)) else {
+                        return Err(crate::i18n::trf("Can't play this file: {e}", &[("e", &e)]));
+                    };
+                    let buf = rodio::buffer::SamplesBuffer::new(ch, rate, pcm);
+                    let duration = buf.total_duration();
+                    (Box::new(buf), duration)
+                }
+                None => return Err(crate::i18n::trf("Can't play this file: {e}", &[("e", &e)])),
+            },
+        };
 
         let sink = Sink::connect_new(output.mixer());
         sink.set_volume(if self.muted { 0.0 } else { 1.0 });
-        sink.append(decoder);
+        sink.append(source);
         sink.play(); // force start - connect_new can leave it paused on first open
 
         self.current = Some(Playing {
