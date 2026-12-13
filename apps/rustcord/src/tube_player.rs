@@ -338,7 +338,7 @@ impl TubePlayer {
     /// Draw the window's picture and controls into `ui` (the window is
     /// `rect` big; the bottom 36 px are the controls bar).
     fn draw(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.available_rect();
+        let rect = ui.available_rect_before_wrap();
         let bar_h = 36.0;
         let pic = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - bar_h));
         // The picture, shown when its time comes on the pipeline's clock.
@@ -347,7 +347,7 @@ impl TubePlayer {
             (Some(tex), _) => {
                 let ts = tex.size_vec2();
                 let scale = (pic.width() / ts.x).min(pic.height() / ts.y);
-                egui::Image::from_texture(tex.texture_id(), tex.size()).paint_at(ui, Rect::from_center_size(pic.center(), ts * scale));
+                egui::Image::from_texture(tex).paint_at(ui, Rect::from_center_size(pic.center(), ts * scale));
             }
             (None, Some(err)) => {
                 ui.painter().text(pic.center() - egui::vec2(0.0, 10.0), Align2::CENTER_CENTER, err.clone(), FontId::proportional(13.0), Color32::WHITE);

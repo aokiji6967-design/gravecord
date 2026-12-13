@@ -442,7 +442,7 @@ fn run_pair(url: &str, audio_url: Option<&str>, shared: &Arc<Mutex<Shared>>, ctl
     // caller handles (its window offers the browser instead).
     let pair = audio_url.is_some();
     let mut source = url.to_string();
-    let mut audio_source = audio_url.map(str::to_string);
+    let audio_source = audio_url.map(str::to_string);
     let mut audio_running = false;
     loop {
         if !audio_running {
