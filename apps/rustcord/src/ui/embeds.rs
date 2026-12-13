@@ -207,7 +207,7 @@ fn play_pill(ui: &mut Ui, center: egui::Pos2, id: egui::Id, play: bool, external
     let mut x = pill.left() + 12.0;
     let mut clicked = (false, false);
     let mut play_hovered = false;
-    let button = |ui: &mut Ui, x: f32, glyph: &str, size: f32, key: &str, tip: &str| -> bool {
+    let mut button = |ui: &mut Ui, x: f32, glyph: &str, size: f32, key: &str, tip: &str| -> bool {
         let r = Rect::from_min_size(pos2(x, pill.top() + 12.0), vec2(24.0, 24.0));
         let resp = ui.interact(r, id.with(key), Sense::click());
         let color = Color32::WHITE.gamma_multiply(if resp.hovered() { 1.0 } else { 0.6 });
