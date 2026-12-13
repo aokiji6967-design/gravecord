@@ -1102,9 +1102,12 @@ impl RustCord {
     fn component_ui(&self, ui: &mut Ui, m: &Message, c: &Component, actions: &mut Vec<UiAction>) {
         let t = &self.theme;
         match c.kind {
-            // Action row.
+            // Action row: one line like Discord's — a row that is too wide
+            // for its container overflows (clipped at the edge) instead of
+            // wrapping its last button onto a second row (the squeezed
+            // Soundly card in issues/satty-20261213-17:06:41.png).
             1 => {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     for child in &c.components {
                         self.component_ui(ui, m, child, actions);
@@ -1202,9 +1205,13 @@ impl RustCord {
                 ui.add_space(gap);
             }
             // Container: a card with an optional accent bar, like an embed.
+            // Discord sizes it to its content (400 px floor) and lets it
+            // overflow a narrow pane; squeezing it to the pane instead
+            // collapsed the section text/album art and wrapped button rows
+            // (issues/satty-20261213-17:06:41.png).
             17 => {
                 ui.add_space(4.0);
-                let w = ui.available_width().min(600.0);
+                let w = ui.available_width().min(600.0).max(436.0);
                 let frame = Frame::none()
                     .fill(t.surface_high)
                     .stroke(Stroke::new(1.0_f32, t.border_subtle))
@@ -1212,6 +1219,7 @@ impl RustCord {
                     .inner_margin(Margin { left: if c.accent_color.is_some() { 20.0 } else { 16.0 }, right: 16.0, top: 16.0, bottom: 16.0 })
                     .show(ui, |ui| {
                         ui.set_width(w - 36.0);
+                        ui.set_min_width(w - 36.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
                         for child in &c.components {
                             self.component_ui(ui, m, child, actions);
