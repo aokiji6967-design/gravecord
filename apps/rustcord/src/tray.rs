@@ -205,7 +205,7 @@ mod linux {
         WATCHING.call_once(|| {
             let _ = std::thread::Builder::new().name("rustcord-notify-clicks".into()).spawn(|| {
                 let proxy = bus().and_then(|c| {
-                    zbus::blocking::Proxy::new(&c, NOTIFY_DEST, NOTIFY_PATH, NOTIFY_IFACE)
+                    zbus::blocking::Proxy::new(&c, NOTIFY_DEST, NOTIFY_PATH, NOTIFY_IFACE).ok()
                 });
                 let Ok(proxy) = proxy else {
                     log::info!("notifications: click-jump unavailable (no notification server on the session bus)");
