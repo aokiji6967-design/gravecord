@@ -18,7 +18,7 @@
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Rect, Sense};
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, Duration};
 
@@ -36,6 +36,7 @@ pub struct TubeRequest {
 }
 
 /// The outcome of resolving one request, from the extraction thread.
+#[derive(Clone)]
 pub enum TubeOutcome {
     /// Play this single (muxed) stream address natively.
     Native(String),
@@ -111,10 +112,13 @@ pub fn start(req: TubeRequest) {
         return;
     }
     crate::video_player::warm_gst();
-    let watch = req.watch;
-    let _ = std::thread::Builder::new().name("rustcord-tube".into()).spawn(move || {
-        let _ = tx.send(resolve(&watch));
-    });
+    // Share, never duplicate: if this video is already resolving (the
+    // hover prefetch the click interrupted was mid-extraction), join
+    // that one instead of racing a second yt-dlp against it — the race
+    // is what made one logged resolve take 21 s while a finished one
+    // sat unused.
+    log::info!("tube player: resolving {}", req.watch);
+    ensure_resolve(&req.watch, Some(tx));
 }
 
 /// Stop whatever is resolving (the window, if any, is closed by the
@@ -166,6 +170,65 @@ fn cache_put(watch: &str, out: &TubeOutcome) {
     }
 }
 
+/// Resolutions in flight, by watch page: every waiter for the same
+/// video (a hover prefetch and the click that follows it, a replay
+/// racing its own prefetch) hangs off the one yt-dlp run. The owner
+/// publishes the outcome to all of them and drops the entry; the
+/// result is in the cache before anyone is told, so a caller arriving
+/// mid-publish takes the cache path instead of starting over.
+static INFLIGHT: OnceLock<Mutex<HashMap<String, Vec<Sender<TubeOutcome>>>>> = OnceLock::new();
+
+fn inflight() -> &'static Mutex<HashMap<String, Vec<Sender<TubeOutcome>>>> {
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn publish(watch: &str, out: TubeOutcome) {
+    let waiters = {
+        let Ok(mut g) = inflight().lock() else { return };
+        g.remove(watch).unwrap_or_default()
+    };
+    for tx in waiters {
+        let _ = tx.send(out.clone());
+    }
+}
+
+/// Make sure `watch` is being resolved, starting the one shared run
+/// when nobody is on it yet. `tx` (when given) receives the outcome
+/// like every other waiter.
+fn ensure_resolve(watch: &str, tx: Option<Sender<TubeOutcome>>) {
+    if let Some(c) = cache_get(watch) {
+        if let Some(tx) = tx {
+            let _ = tx.send(c.into_outcome());
+        }
+        return;
+    }
+    let owner = {
+        let Ok(mut g) = inflight().lock() else {
+            // Poisoned lock: resolve alone rather than strand the caller.
+            let w = watch.to_string();
+            if let Some(tx) = tx {
+                let _ = std::thread::Builder::new().name("rustcord-tube".into()).spawn(move || {
+                    let _ = tx.send(resolve(&w));
+                });
+            }
+            return;
+        };
+        let owner = !g.contains_key(watch);
+        let e = g.entry(watch.to_string()).or_default();
+        if let Some(tx) = tx {
+            e.push(tx);
+        }
+        owner
+    };
+    if owner {
+        let w = watch.to_string();
+        let _ = std::thread::Builder::new().name("rustcord-tube".into()).spawn(move || {
+            let out = resolve(&w);
+            publish(&w, out);
+        });
+    }
+}
+
 /// Which watch page a hover prefetch is resolving (one at a time).
 static PREFETCHING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -192,15 +255,18 @@ pub fn prefetch(watch: &str) {
         *g = Some(watch.to_string());
     }
     let watch = watch.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    ensure_resolve(&watch, Some(tx));
     let _ = std::thread::Builder::new().name("rustcord-tube-prefetch".into()).spawn(move || {
-        let out = resolve(&watch);
-        if let Ok(mut g) = prefetching().lock() {
-            if g.as_deref() == Some(watch.as_str()) {
-                *g = None;
+        if let Ok(out) = rx.recv() {
+            if let Ok(mut g) = prefetching().lock() {
+                if g.as_deref() == Some(watch.as_str()) {
+                    *g = None;
+                }
             }
-        }
-        if matches!(out, TubeOutcome::Native(_) | TubeOutcome::NativePair { .. }) {
-            log::info!("tube player: prefetched {watch}");
+            if matches!(out, TubeOutcome::Native(_) | TubeOutcome::NativePair { .. }) {
+                log::info!("tube player: prefetched {watch}");
+            }
         }
     });
 }
@@ -303,9 +369,62 @@ fn which_in_path(name: &str) -> Option<String> {
     None
 }
 
-/// Ask yt-dlp for the stream addresses of `watch`. Runs on its own thread
-/// (extraction takes a second or two); failures come back as data, never
-/// panics, and the caller decides what to tell the user.
+/// The result of one yt-dlp run: the stream addresses it printed, its
+/// refusal reason, or that it could not be run at all.
+enum YtRun {
+    Urls(Vec<String>),
+    Refused(Option<String>),
+    SpawnFailed(std::io::Error),
+}
+
+/// One `yt-dlp -g` run for `watch`. `fast` passes `--no-js-runtimes`:
+/// without a JS runtime yt-dlp skips solving YouTube's JS challenge,
+/// which locally more than halves extraction (3-6 s instead of
+/// 8-11 s, measured across several videos). The trade: no progressive
+/// (muxed) formats without JS, so the fast pass comes back as a
+/// demuxed pair, which the paired player handles — its addresses were
+/// verified serving fine — and some videos may refuse outright, which
+/// is why `resolve` falls through to a full pass on any fast failure.
+/// An old yt-dlp that does not know the flag just refuses the fast
+/// pass instantly and lands on the same fallback.
+fn run_yt_dlp(exe: &str, format: &str, watch: &str, fast: bool) -> YtRun {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--no-playlist", "--no-warnings", "--socket-timeout", "15"]);
+    if fast {
+        cmd.arg("--no-js-runtimes");
+    }
+    cmd.args(["-g", "-f", format, "--", watch]);
+    match cmd.output() {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            YtRun::Urls(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        }
+        Ok(o) => {
+            // yt-dlp said no (removed video, age gate, …): its first stderr
+            // line says why, trimmed and short; the webview player is the
+            // honest fallback either way.
+            let err = String::from_utf8_lossy(&o.stderr);
+            let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            YtRun::Refused((!line.is_empty()).then(|| format!("yt-dlp: {}", line.chars().take(160).collect::<String>())))
+        }
+        Err(e) => YtRun::SpawnFailed(e),
+    }
+}
+
+/// Printed stream addresses → the outcome to play: one is a muxed
+/// stream, two (or more) a demuxed picture+sound pair.
+fn urls_outcome(urls: &[String]) -> TubeOutcome {
+    match urls {
+        [one] => TubeOutcome::Native(one.clone()),
+        [video, audio, ..] => TubeOutcome::NativePair { video: video.clone(), audio: audio.clone() },
+        _ => TubeOutcome::Failed(Some(crate::i18n::tr("yt-dlp found no streams for this video.").to_string())),
+    }
+}
+
+/// Ask yt-dlp for the stream addresses of `watch`: the fast
+/// (no-JS-runtime) pass first, the full pass behind it. Runs on its
+/// own thread (extraction takes seconds); failures come back as
+/// data, never panics, and the caller decides what to tell the user.
 fn resolve(watch: &str) -> TubeOutcome {
     let t0 = Instant::now();
     let Some(exe) = yt_dlp() else { return TubeOutcome::Webview };
@@ -315,36 +434,27 @@ fn resolve(watch: &str) -> TubeOutcome {
     // H.264 is preferred within the pair: it decodes everywhere, while
     // AV1 (the other 720p mp4s) needs a decoder some installs lack.
     let format = "best[height<=720][ext=mp4]/bestvideo[height<=720][ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best";
-    let out = std::process::Command::new(&exe)
-        .args(["--no-playlist", "--no-warnings", "--socket-timeout", "15", "-g", "-f", format, "--", watch])
-        .output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
-            // yt-dlp said no (removed video, age gate, …): its first stderr
-            // line says why, trimmed and short; the webview player is the
-            // honest fallback either way.
-            let err = String::from_utf8_lossy(&o.stderr);
-            let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            let msg = (!line.is_empty()).then(|| format!("yt-dlp: {}", line.chars().take(160).collect::<String>()));
+    let finish = |out: TubeOutcome, fast: bool| {
+        log::info!("tube player: resolved {watch} in {} ms{}", t0.elapsed().as_millis(), if fast { " (no-js fast pass)" } else { "" });
+        cache_put(watch, &out);
+        out
+    };
+    if let YtRun::Urls(urls) = run_yt_dlp(&exe, format, watch, true) {
+        if !urls.is_empty() {
+            return finish(urls_outcome(&urls), true);
+        }
+    }
+    match run_yt_dlp(&exe, format, watch, false) {
+        YtRun::Urls(urls) => finish(urls_outcome(&urls), false),
+        YtRun::Refused(msg) => {
             log::info!("tube player: yt-dlp refused {watch} ({:?})", msg.as_deref());
-            return TubeOutcome::Failed(msg);
+            TubeOutcome::Failed(msg)
         }
-        Err(e) => {
+        YtRun::SpawnFailed(e) => {
             log::info!("tube player: couldn't run yt-dlp ({e})");
-            return TubeOutcome::Webview;
+            TubeOutcome::Webview
         }
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let urls: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let out = match urls.as_slice() {
-        [one] => TubeOutcome::Native((*one).to_string()),
-        [video, audio, ..] => TubeOutcome::NativePair { video: (*video).to_string(), audio: (*audio).to_string() },
-        _ => TubeOutcome::Failed(Some(crate::i18n::tr("yt-dlp found no streams for this video.").to_string())),
-    };
-    log::info!("tube player: resolved {watch} in {} ms", t0.elapsed().as_millis());
-    cache_put(watch, &out);
-    out
+    }
 }
 
 /// The pop-out window's player: one native video player (a demuxed pair,
