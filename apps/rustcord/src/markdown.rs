@@ -250,15 +250,23 @@ fn parse_angle(chars: &[char]) -> Option<(Inline, usize)> {
     Some((inline, len))
 }
 
-/// `[text](https://url)`
+/// `[text](https://url)` or `[text](<https://url>)` (Discord accepts the
+/// angle-bracket form — music bots such as Soundly send Spotify links that
+/// way inside Components V2 text, and without it they render literally).
 fn parse_masked(chars: &[char]) -> Option<(String, String, usize)> {
     let close = chars.iter().take(200).position(|c| *c == ']' || *c == '\n')?;
     if chars[close] != ']' || chars.get(close + 1) != Some(&'(') {
         return None;
     }
-    let url_start = close + 2;
-    let url_len = chars[url_start..].iter().take(500).position(|c| *c == ')' || c.is_whitespace())?;
-    if chars[url_start + url_len] != ')' {
+    let bracketed = chars.get(close + 2) == Some(&'<');
+    let url_start = close + 2 + usize::from(bracketed);
+    let url_len = chars[url_start..].iter().take(500).position(|c| *c == ')' || (bracketed && *c == '>') || c.is_whitespace())?;
+    let after = url_start + url_len;
+    if bracketed {
+        if chars.get(after) != Some(&'>') || chars.get(after + 1) != Some(&')') {
+            return None;
+        }
+    } else if chars.get(after) != Some(&')') {
         return None;
     }
     let url: String = chars[url_start..url_start + url_len].iter().collect();
@@ -266,7 +274,7 @@ fn parse_masked(chars: &[char]) -> Option<(String, String, usize)> {
         return None;
     }
     let text: String = chars[1..close].iter().collect();
-    Some((text, url, url_start + url_len + 1))
+    Some((text, url, after + usize::from(bracketed) + 1))
 }
 
 pub fn parse_inline(s: &str, spoilers: &mut usize) -> Vec<Inline> {
@@ -478,6 +486,20 @@ mod tests {
         assert!(v.contains(&Inline::User(Id(123))));
         assert!(v.iter().any(|i| matches!(i, Inline::Link { url, .. } if url == "https://x.com/a")));
         assert!(v.iter().any(|i| matches!(i, Inline::Emoji { id, .. } if *id == Id(456))));
+    }
+
+    #[test]
+    fn masked_link_angle_brackets() {
+        // Soundly's Components V2 text: [Song](<https://open.spotify.com/…>)
+        let mut n = 0;
+        let v = parse_inline("## [Russian Bandana](<https://open.spotify.com/track/1dFrZr9eMUSFqeag04ClqD>)", &mut n);
+        assert!(v.iter().any(|i| matches!(i, Inline::Link { text, url, .. } if text == "Russian Bandana" && url == "https://open.spotify.com/track/1dFrZr9eMUSFqeag04ClqD")));
+        // Unbracketed form still works, and a bracketed URL keeps its tail.
+        let mut n = 0;
+        let v = parse_inline("[a](https://x.com/a) [b](<https://x.com/b>) tail", &mut n);
+        assert!(v.iter().any(|i| matches!(i, Inline::Link { url, .. } if url == "https://x.com/a")));
+        assert!(v.iter().any(|i| matches!(i, Inline::Link { text, url, .. } if text == "b" && url == "https://x.com/b")));
+        assert!(v.iter().any(|i| matches!(i, Inline::Text(t, _) if t.trim() == "tail")));
     }
 
     #[test]
