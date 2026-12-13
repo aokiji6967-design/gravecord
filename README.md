@@ -603,3 +603,33 @@ artwork and fonts belong to Discord Inc. and its licensors and aren't covered by
 <div align="center">
 <sub>Made with 🦀 and Rust. Not affiliated with Discord Inc.</sub>
 </div>
+
+---
+
+## Maintainers — this fork (Linux)
+
+This copy is maintained as `aokiji6967-design/gravecord` on GitHub
+(upstream: `VRonGitHub/RustCord`, version 0.4.48 + Linux patches:
+GStreamer inline video, GIF picker `media_format=gif` off-Windows,
+system-font fallbacks incl. math letters, voice-member Move/Disconnect).
+
+**Working rules for this fork**
+
+1. **Never compile on the maintainer's machine** (low-RAM device used for
+   everything else). All builds run on GitHub Actions
+   (`.github/workflows/linux.yml`); locally we only download the run
+   artifact, verify its `.sha256`, run `install.sh`, and relaunch.
+2. **Push via git over HTTPS** as user `aokiji6967-design`
+   (`aokiji6967-design@users.noreply.github.com`) to
+   `github.com/aokiji6967-design/gravecord`, branch `main`, authenticated
+   with a personal access token supplied through a local `GIT_ASKPASS`
+   helper (`/tmp/ap.sh`, mode 700, **not in this repo** — the token itself
+   is never committed; it lives only in the maintainer's private notes).
+3. **Track every build:** note the commit SHA and the Actions run ID,
+   wait for the Linux run to go green, install its artifact, verify on
+   device (log lines, screenshot), and record the result in the
+   maintainer's project README before calling the change done.
+
+Known issue being tracked: Linux inline video can fail with
+"couldn't assemble the pipeline" (`apps/rustcord/src/video_player.rs`);
+see the maintainer README for diagnosis status.
