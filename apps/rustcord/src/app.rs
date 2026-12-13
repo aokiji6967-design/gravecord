@@ -245,6 +245,8 @@ pub struct RustCord {
     pub video_channel: Option<Id>,
     /// A YouTube embed playing natively in its own small window.
     pub tube_player: Option<crate::tube_player::TubePlayer>,
+    /// The YouTube search window (ytsearch; no browser, no webview).
+    pub tube_search: Option<crate::tube_player::TubeSearch>,
     /// A provider's player (YouTube, Spotify…) open over an embed.
     pub embed_view: Option<crate::embed_view::EmbedView>,
     /// Where the last frame drew the playing embed's box (and the chat's
@@ -700,6 +702,7 @@ impl RustCord {
             video_player: None,
             video_channel: None,
             tube_player: None,
+            tube_search: None,
             embed_view: None,
             pending_place: None,
             embed_request: None,
@@ -4162,6 +4165,27 @@ impl RustCord {
     /// close it when its window was shut, its video failed, or the channel
     /// changed under it.
     fn manage_tube(&mut self, ctx: &egui::Context) {
+        // The search window: poll it, and play whatever its user picked
+        // the same way an embed click does (through the player window,
+        // with no embed to fall back on).
+        if let Some(search) = &mut self.tube_search {
+            search.show(ctx);
+            if let Some((watch, title)) = search.take_chosen() {
+                let channel = self.current_channel;
+                log::info!("tube search: playing {watch}");
+                if let Some(t) = &mut self.tube_player {
+                    t.close();
+                }
+                self.video_player = None;
+                crate::tube_player::start(crate::tube_player::TubeRequest {
+                    key: (channel.unwrap_or_default(), usize::MAX),
+                    channel: channel.unwrap_or_default(),
+                    watch: watch.clone(),
+                    embed: None,
+                    title: Some(title),
+                });
+            }
+        }
         // A resolution that finished: open its window, hand it to the
         // webview player, or tell the user.
         if let Some((key, channel, watch, embed, title, out)) = crate::tube_player::take_outcome() {

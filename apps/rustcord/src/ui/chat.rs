@@ -754,6 +754,7 @@ impl RustCord {
         let mut search_bar: Option<(Rect, Option<usize>)> = None;
         let mut open_notify: Option<Rect> = None;
         let (mut start_call, mut start_video, mut toggle_group_members, mut open_invite) = (false, false, false, false);
+        let mut open_tube_search = false;
         let mut open_threads: Option<Pos2> = None;
         let mut go_parent: Option<Id> = None;
         let is_forum = channel_kind::is_forum(channel.kind);
@@ -868,6 +869,15 @@ impl RustCord {
                         ui.add_space(4.0);
                         do_search = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.search_input.trim().is_empty();
                         search_bar = Some((sr, key_pick));
+                        // YouTube search: native, no browser (yt-dlp only).
+                        {
+                            let on = self.tube_search.is_some();
+                            let tip = if on { crate::i18n::tr("Close YouTube Search") } else { crate::i18n::tr("Search YouTube") };
+                            let r = header_icon(ui, &t, icon::PLAY, on, tip);
+                            if r.clicked() {
+                                open_tube_search = true;
+                            }
+                        }
                         if channel.guild_id.is_some() {
                             let r = header_icon(ui, &t, icon::PEOPLE, self.show_members, if self.show_members { crate::i18n::tr("Hide Member List") } else { crate::i18n::tr("Show Member List") });
                             toggle_members = r.clicked();
@@ -974,6 +984,17 @@ impl RustCord {
         }
         if let Some((bar, key_pick)) = search_bar {
             self.search_suggest_ui(ui.ctx(), bar, ch, search_id, key_pick);
+        }
+        if open_tube_search {
+            if self.tube_search.is_some() {
+                self.tube_search = None;
+            } else {
+                // Stop any embed-webview noise first, like an embed click does.
+                if let Some(v) = &mut self.embed_view {
+                    v.stop();
+                }
+                self.tube_search = Some(crate::tube_player::TubeSearch::new());
+            }
         }
         if do_search {
             let query = self.search_input.trim().to_string();
