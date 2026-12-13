@@ -36,7 +36,7 @@ pub enum TrayAction {
 #[cfg(windows)]
 pub use win::{ask_others_to_quit, from_tray, has_taskbar_button, is_foreground, notify, others_running, remove, round_corners, set_badge, taskbar_restarted, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
 #[cfg(target_os = "linux")]
-pub use linux::{notify, remove, start};
+pub use linux::{icon_up, notify, remove, start};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn start(_: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
@@ -58,6 +58,10 @@ pub fn is_foreground(_: isize) -> Option<bool> {
 pub fn take_keyboard_focus(_: isize) {}
 #[cfg(not(windows))]
 pub fn set_window_icons(_: isize) {}
+#[cfg(not(target_os = "linux"))]
+pub fn icon_up() -> bool {
+    cfg!(windows)
+}
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn notify(_: &str, _: &str) {}
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -149,6 +153,14 @@ mod linux {
 
     /// The running tray service, kept so it can be taken down before exiting.
     static TRAY: OnceLock<Mutex<Option<ksni::blocking::Handle<Tray>>>> = OnceLock::new();
+    /// Whether the status notifier icon actually registered. The picks
+    /// channel exists either way (popup clicks arrive on it too), but the
+    /// window may only hide in the notification area behind a real icon.
+    static ICON_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn icon_up() -> bool {
+        ICON_UP.load(std::sync::atomic::Ordering::Relaxed)
+    }
 
     // ---- Desktop notifications (org.freedesktop.Notifications) ------------
     //
@@ -220,6 +232,7 @@ mod linux {
                     let clicked: Result<(u32, String), _> = msg.body().deserialize_unchecked();
                     if let Ok((_, action)) = clicked {
                         if action == "default" {
+                            log::info!("notifications: popup clicked, opening RustCord there");
                             send(TrayAction::Notification);
                         }
                     }
@@ -245,8 +258,13 @@ mod linux {
             };
             // Notify(app_name, replaces_id, app_icon, summary, body, actions,
             // hints, expire_timeout): replaces 0 never stacks onto an older
-            // popup, expire 0 leaves the timeout to the daemon's rules, and
-            // no hints/actions keeps the popup plain, like Vesktop's.
+            // popup and expire 0 leaves the timeout to the daemon's rules.
+            // The one "default" action is what makes the popup itself
+            // clickable (the spec: the default action is usually invoked by
+            // clicking the notification); without it a daemon running
+            // `do_action` on click has nothing to invoke and the click only
+            // dismisses the popup. Its label is never shown as a button,
+            // same as Chromium/Electron's "Activate"/"View" default.
             type Hints = std::collections::HashMap<String, zbus::zvariant::Value<'static>>;
             let args: (&str, u32, &str, String, String, Vec<&str>, Hints, i32) = (
                 "RustCord",
@@ -254,7 +272,7 @@ mod linux {
                 "rustcord",
                 title,
                 if text.is_empty() { " ".into() } else { text },
-                Vec::new(),
+                vec!["default", crate::i18n::tr("Open")],
                 Hints::new(),
                 0,
             );
@@ -344,8 +362,11 @@ mod linux {
         .clone()
     }
 
-    /// Start the tray icon. Picks arrive on the returned channel. `None` when
-    /// the desktop has no StatusNotifier host.
+    /// Start the tray icon. Picks arrive on the returned channel, which is
+    /// handed back even when the desktop has no StatusNotifier host: popup
+    /// clicks ([`TrayAction::Notification`]) reach the app the same way, and
+    /// dropping the receiver would silently swallow them. Whether an icon
+    /// is really up is [`icon_up`]'s answer, for close-to-tray.
     pub fn start(ctx: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
         use ksni::blocking::TrayMethods;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -356,14 +377,19 @@ mod linux {
         watch_clicks();
         match (Tray { tx, ctx }).spawn() {
             Ok(handle) => {
-                *TRAY.get_or_init(|| Mutex::new(None)).lock().ok()? = Some(handle);
+                if let Ok(mut slot) = TRAY.get_or_init(|| Mutex::new(None)).lock() {
+                    *slot = Some(handle);
+                }
+                ICON_UP.store(true, std::sync::atomic::Ordering::Relaxed);
                 log::info!("tray: Linux status notifier started");
                 Some(rx)
             }
             Err(e) => {
-                // GNOME without its AppIndicator extension is the usual case.
-                log::info!("tray: no notification-area icon on this desktop ({e})");
-                None
+                // GNOME without its AppIndicator extension is the usual case:
+                // no icon, but popup clicks and popups still work.
+                ICON_UP.store(false, std::sync::atomic::Ordering::Relaxed);
+                log::info!("tray: no notification-area icon on this desktop ({e}); popup clicks still work");
+                Some(rx)
             }
         }
     }

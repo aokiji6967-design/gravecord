@@ -622,7 +622,9 @@ impl RustCord {
         let Launch { accounts, session } = launch;
         let nav = crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref());
         let tray = crate::tray::start(cc.egui_ctx.clone());
-        let tray_usable = tray.is_some();
+        // The channel is there even with no tray icon (popup clicks arrive on
+        // it); close-to-tray additionally needs an icon actually up.
+        let tray_usable = crate::tray::icon_up();
         let window_file = crate::window_place::file(demo);
         let window_place = crate::window_place::load(window_file.as_deref());
         let gpu = cc.gl.as_ref().map(|gl| {
@@ -1034,7 +1036,7 @@ impl RustCord {
     /// area (Windows and Linux; macOS has no tray icon).
     pub fn tray_available(&self) -> bool {
         let window_known = self.hwnd != 0 || !cfg!(windows);
-        cfg!(any(windows, target_os = "linux")) && window_known && self.tray.is_some() && self.tray_usable
+        cfg!(any(windows, target_os = "linux")) && window_known && self.tray.is_some() && (self.tray_usable || crate::tray::icon_up())
     }
 
     /// "Minimize RustCord to System Tray", as Discord does it: closing the
