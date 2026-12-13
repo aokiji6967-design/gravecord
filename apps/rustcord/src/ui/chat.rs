@@ -53,6 +53,11 @@ pub enum UiAction {
     VideoFullscreen,
     /// Open the provider's player (YouTube, Spotify…) over an embed.
     PlayEmbed { key: crate::embed_view::Key, channel: Id, src: String, bg: Color32 },
+    /// Play a YouTube embed natively in its own small window (streams
+    /// resolved by yt-dlp; falls back to `PlayEmbed` when that can't).
+    PlayTube { key: crate::embed_view::Key, channel: Id, watch: String, embed: Option<String>, title: Option<String> },
+    /// Stop the native YouTube window (its embed's pill was clicked again).
+    StopTube,
     /// The ✕ beside an embed: remove all embeds from the message.
     SuppressEmbeds { channel: Id, msg: Id },
     /// A reaction's tooltip was clicked: open the Reactions dialog on it.
@@ -1286,6 +1291,11 @@ impl RustCord {
                     if let Some(v) = &mut self.embed_view {
                         v.stop();
                     }
+                    if let Some(t) = &mut self.tube_player {
+                        t.close();
+                    }
+                    self.tube_player = None;
+                    crate::tube_player::cancel();
                     self.video_channel = self.current_channel;
                     self.video_player = Some(crate::video_player::VideoPlayer::start(&self.ctx, url, false));
                 }
@@ -1304,6 +1314,27 @@ impl RustCord {
                 if let Some(p) = &mut self.video_player {
                     p.fullscreen = !p.fullscreen;
                 }
+            }
+            UiAction::PlayTube { key, channel, watch, embed, title } => {
+                // One thing plays at a time, like Discord: the webview and
+                // the inline video stop; the native window takes over.
+                if let Some(v) = &mut self.embed_view {
+                    v.stop();
+                }
+                self.video_player = None;
+                if let Some(t) = &mut self.tube_player {
+                    t.close();
+                }
+                self.tube_player = None;
+                crate::tube_player::start(crate::tube_player::TubeRequest { key, channel, watch, embed, title });
+                self.toast(crate::i18n::tr("Loading the video…"), false);
+            }
+            UiAction::StopTube => {
+                if let Some(t) = &mut self.tube_player {
+                    t.close();
+                }
+                self.tube_player = None;
+                crate::tube_player::cancel();
             }
             UiAction::PlayEmbed { key, channel, src, bg } => {
                 // (The webview is kept: the new player loads in it.)

@@ -242,11 +242,22 @@ impl rodio::Source for StreamSource {
 impl VideoPlayer {
     /// Start playing `url`.
     pub fn start(ctx: &egui::Context, url: String, muted: bool) -> Self {
+        Self::spawn(ctx, url, None, muted)
+    }
+
+    /// Start playing a picture and (optionally) its sound as two separate
+    /// stream addresses, the way YouTube serves them: one pipeline holds
+    /// both (elsewhere, two decoders sharing the player's controls).
+    pub fn start_pair(ctx: &egui::Context, video_url: String, audio_url: Option<String>, muted: bool) -> Self {
+        Self::spawn(ctx, video_url, audio_url, muted)
+    }
+
+    fn spawn(ctx: &egui::Context, url: String, audio_url: Option<String>, muted: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared { loading: true, ..Default::default() }));
         let ctl = Arc::new(Ctl::default());
-        let (sh, c, ctx2, u) = (shared.clone(), ctl.clone(), ctx.clone(), url.clone());
+        let (sh, c, ctx2, u, a) = (shared.clone(), ctl.clone(), ctx.clone(), url.clone(), audio_url.clone());
         let _ = std::thread::Builder::new().name("rustcord-video".into()).spawn(move || {
-            if let Err(e) = run(&u, &sh, &c, &ctx2) {
+            if let Err(e) = run_pair(&u, a.as_deref(), &sh, &c, &ctx2) {
                 if let Ok(mut s) = sh.lock() {
                     s.error = Some(e);
                     s.loading = false;
@@ -423,21 +434,28 @@ fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn run(url: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+fn run_pair(url: &str, audio_url: Option<&str>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     // Stream it; if Windows can't open the address itself, fall back to a
-    // downloaded copy on disk.
+    // downloaded copy on disk. A demuxed pair has no such fallback: two
+    // addresses can't become one file we could download (and YouTube's
+    // signed addresses expire), so a pair that won't open is an error the
+    // caller handles (its window offers the browser instead).
+    let pair = audio_url.is_some();
     let mut source = url.to_string();
+    let mut audio_source = audio_url.map(str::to_string);
     let mut audio_running = false;
     loop {
         if !audio_running {
             audio_running = true;
-            spawn_audio(source.clone(), shared.clone(), ctl.clone());
+            // A pair's sound comes from its own address; a single stream's,
+            // from the stream itself.
+            spawn_audio(audio_source.clone().unwrap_or_else(|| source.clone()), shared.clone(), ctl.clone());
         }
-        match play_once(&source, shared, ctl, ctx) {
+        match play_once_pair(&source, audio_source.as_deref(), shared, ctl, ctx) {
             Ok(()) => {}
             Err(e) => {
                 let never_started = shared.lock().map(|s| !s.started).unwrap_or(false);
-                if never_started && source == url && !ctl.stop.load(Ordering::Relaxed) {
+                if never_started && source == url && !pair && !ctl.stop.load(Ordering::Relaxed) {
                     log::info!("video: couldn't stream ({e}); downloading it instead");
                     clear_temp();
                     source = download_to_file(url, &ctl.stop).map_err(|e| crate::i18n::trf("Couldn't load the video: {e}", &[("e", &e)]))?;
@@ -539,6 +557,26 @@ fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
 fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {}
+
+/// One play through the picture backend: a single stream (`audio: None`)
+/// or a demuxed pair. On Linux the pair is one pipeline (two decoders,
+/// one clock); on Windows the picture thread plays the video address and
+/// the sound thread the audio one, kept in step by the same clock as any
+/// other video.
+#[cfg(target_os = "linux")]
+fn play_once_pair(source: &str, audio: Option<&str>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+    gstreamer_backend::play_once_pair(source, audio, shared, ctl, ctx)
+}
+
+#[cfg(windows)]
+fn play_once_pair(source: &str, _audio: Option<&str>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+    play_once(source, shared, ctl, ctx)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn play_once_pair(_: &str, _: Option<&str>, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -> Result<(), String> {
+    Err(crate::i18n::tr("Videos play on Windows only for now.").into())
+}
 
 /// Decode from the start (or the pending seek) to the end, at real speed.
 #[cfg(windows)]
@@ -775,10 +813,36 @@ mod gstreamer_backend {
         }
     }
 
+    /// Link one decoded track to its branch (see the call sites). A pad
+    /// already linked to a branch whose head is taken fails the link and
+    /// is left alone — a demuxed pair's second decoder only adds sound.
+    fn link_pad(pad: &gst::Pad, vconv: &gst::Element, aconv: &gst::Element, has_audio: bool) {
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let Some(name) = caps.structure(0).map(|s| s.name().to_string()) else { return };
+        let head = if name.starts_with("video/") {
+            vconv
+        } else if name.starts_with("audio/") && has_audio {
+            aconv
+        } else {
+            return;
+        };
+        let Some(head_pad) = head.static_pad("sink") else { return };
+        if pad.link(&head_pad).is_err() {
+            log::debug!("video: couldn't link the {name} stream");
+        }
+    }
+
     /// Decode from the start (or the pending seek) to the end, at real
     /// speed, mirroring the shape of the Windows `play_once`: same `Ctl`
     /// controls, same `Shared` state, same results.
     pub fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+        play_once_pair(source, None, shared, ctl, ctx)
+    }
+
+    /// The same, with the picture and the sound as two stream addresses:
+    /// a second decoder feeds the same audio branch, so pause, seek, mute
+    /// and the end all apply to both at once, as they do to one file.
+    pub fn play_once_pair(source: &str, audio_source: Option<&str>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
         init()?;
         let uri = to_uri(source)?;
         // Set on the way out, before the pipeline goes to NULL.
@@ -794,6 +858,21 @@ mod gstreamer_backend {
             .property("uri", uri.as_str())
             .build()
             .map_err(|_| "no uridecodebin (is gst-plugins-base installed?)")?;
+        // A demuxed pair's sound: its own decoder into the same audio
+        // branch. Built alongside the picture's so the pause / seek / end
+        // handling below needs no second case.
+        let audio_decoder = match audio_source {
+            Some(src) => {
+                let auri = to_uri(src)?;
+                Some(
+                    gst::ElementFactory::make("uridecodebin")
+                        .property("uri", auri.as_str())
+                        .build()
+                        .map_err(|_| "no uridecodebin (is gst-plugins-base installed?)")?,
+                )
+            }
+            None => None,
+        };
         let vconv = make_element("videoconvert")?;
         let vscale = make_element("videoscale")?;
         let vfilter = {
@@ -877,8 +956,16 @@ mod gstreamer_backend {
         // Every step says which call failed, so the player's message (and
         // the log) names it instead of the same five words for all of
         // them.
-        let parts: [&gst::Element; 6] = [&decoder, &vconv, &vscale, &vfilter, vsink.upcast_ref(), &aconv];
-        let names = ["uridecodebin", "videoconvert", "videoscale", "picture filter", "picture sink", "audioconvert"];
+        let parts: Vec<&gst::Element> = if let Some(d) = &audio_decoder {
+            vec![&decoder, d, &vconv, &vscale, &vfilter, vsink.upcast_ref(), &aconv]
+        } else {
+            vec![&decoder, &vconv, &vscale, &vfilter, vsink.upcast_ref(), &aconv]
+        };
+        let mut names: Vec<&str> = vec!["uridecodebin"];
+        if audio_decoder.is_some() {
+            names.push("sound decoder");
+        }
+        names.extend(["videoconvert", "videoscale", "picture filter", "picture sink", "audioconvert"]);
         for (name, el) in names.iter().zip(parts) {
             pipeline
                 .add(el)
@@ -907,21 +994,19 @@ mod gstreamer_backend {
         decoder.connect_pad_added({
             let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), asink.is_some());
             move |_, pad| {
-                let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-                let Some(name) = caps.structure(0).map(|s| s.name().to_string()) else { return };
-                let head = if name.starts_with("video/") {
-                    &vconv
-                } else if name.starts_with("audio/") && has_audio {
-                    &aconv
-                } else {
-                    return;
-                };
-                let Some(head_pad) = head.static_pad("sink") else { return };
-                if pad.link(&head_pad).is_err() {
-                    log::debug!("video: couldn't link the {name} stream");
-                }
+                link_pad(pad, &vconv, &aconv, has_audio);
             }
         });
+        // A demuxed pair's sound decoder: its audio pads join the same
+        // branch (its picture, if the address carried one, is ignored).
+        if let Some(d) = &audio_decoder {
+            d.connect_pad_added({
+                let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), asink.is_some());
+                move |_, pad| {
+                    link_pad(pad, &vconv, &aconv, has_audio);
+                }
+            });
+        }
 
         let bus = pipeline.bus().ok_or("no bus on the video pipeline")?;
         if pipeline.set_state(gst::State::Playing).is_err() {

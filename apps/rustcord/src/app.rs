@@ -240,10 +240,11 @@ pub struct RustCord {
     pub guild_pages: crate::ui::guild_pages::GuildPages,
     /// Text to send once a newly opened DM channel arrives.
     pub pending_dm: Option<(Id, String)>,
-    pub audio: crate::audio::AudioPlayer,
-    /// The inline video that is playing (one at a time), and its channel.
+    pub audio: crate::audio::AudioPlayer,    /// The inline video that is playing (one at a time), and its channel.
     pub video_player: Option<crate::video_player::VideoPlayer>,
     pub video_channel: Option<Id>,
+    /// A YouTube embed playing natively in its own small window.
+    pub tube_player: Option<crate::tube_player::TubePlayer>,
     /// A provider's player (YouTube, Spotify…) open over an embed.
     pub embed_view: Option<crate::embed_view::EmbedView>,
     /// Where the last frame drew the playing embed's box (and the chat's
@@ -698,6 +699,7 @@ impl RustCord {
             audio: Default::default(),
             video_player: None,
             video_channel: None,
+            tube_player: None,
             embed_view: None,
             pending_place: None,
             embed_request: None,
@@ -1310,6 +1312,11 @@ impl RustCord {
         // Players stop: the inline video, a provider's player, a quest video.
         self.video_player = None;
         self.video_channel = None;
+        if let Some(t) = &mut self.tube_player {
+            t.close();
+        }
+        self.tube_player = None;
+        crate::tube_player::cancel();
         self.embed_view = None;
         self.embed_request = None;
         self.pending_place = None;
@@ -4150,6 +4157,79 @@ impl RustCord {
     /// new frames into the texture, the webview over its embed (hidden when
     /// the embed is scrolled away or covered), both closed when you leave
     /// the channel.
+    /// The native YouTube window: open it once its streams resolve (or
+    /// fall back to the webview player), draw it while it is open, and
+    /// close it when its window was shut, its video failed, or the channel
+    /// changed under it.
+    fn manage_tube(&mut self, ctx: &egui::Context) {
+        // A resolution that finished: open its window, hand it to the
+        // webview player, or tell the user.
+        if let Some((key, channel, watch, embed, title, out)) = crate::tube_player::take_outcome() {
+            match out {
+                crate::tube_player::TubeOutcome::Native(url) => {
+                    log::info!("tube player: native window for {watch}");
+                    if let Some(t) = &mut self.tube_player {
+                        t.close();
+                    }
+                    self.tube_player = Some(crate::tube_player::TubePlayer::new(ctx, key, channel, watch, embed, title, url, None));
+                }
+                crate::tube_player::TubeOutcome::NativePair { video, audio } => {
+                    log::info!("tube player: native window (pair) for {watch}");
+                    if let Some(t) = &mut self.tube_player {
+                        t.close();
+                    }
+                    self.tube_player = Some(crate::tube_player::TubePlayer::new(ctx, key, channel, watch, embed, title, video, Some(audio)));
+                }
+                crate::tube_player::TubeOutcome::Webview => {
+                    if let Some(src) = &embed {
+                        log::info!("tube player: no yt-dlp here; webview player for {watch}");
+                        if let Some(v) = &mut self.embed_view {
+                            v.stop();
+                        }
+                        self.video_player = None;
+                        self.embed_request = Some(EmbedRequest { key, channel, src: src.clone(), bg: egui::Color32::BLACK, at: std::time::Instant::now() });
+                    }
+                }
+                crate::tube_player::TubeOutcome::Failed(msg) => {
+                    if let Some(src) = &embed {
+                        log::info!("tube player: extraction failed for {watch}; webview player");
+                        if let Some(v) = &mut self.embed_view {
+                            v.stop();
+                        }
+                        self.video_player = None;
+                        self.embed_request = Some(EmbedRequest { key, channel, src: src.clone(), bg: egui::Color32::BLACK, at: std::time::Instant::now() });
+                    }
+                    if let Some(msg) = msg {
+                        self.toast(msg, true);
+                    }
+                }
+            }
+        }
+        // Leaving the channel closes it, like the other players (the ✕ on
+        // its window is handled inside `show`, which hides the viewport
+        // and marks it closing). Externally-closed windows (the channel
+        // changed, another player took over) get the command here, where
+        // `show` would otherwise return before drawing them.
+        let here = self.current_channel;
+        if let Some(t) = &mut self.tube_player {
+            if Some(t.channel) != here || t.closing() {
+                if !t.closing() {
+                    ctx.send_viewport_cmd_to(t.viewport_id(), egui::ViewportCommand::Close);
+                }
+                t.close();
+            }
+        }
+        if let Some(t) = &mut self.tube_player {
+            t.show(ctx, &mut self.audio);
+            if let Some(url) = t.take_open_url() {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            if t.closing() {
+                self.tube_player = None;
+            }
+        }
+    }
+
     fn manage_players(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         // The emoji picker's skin tone was changed: remember it.
         let tone = crate::emoji::skin_tone();
@@ -4163,6 +4243,7 @@ impl RustCord {
         if let Some(p) = &mut self.video_player {
             p.pump(ctx, &mut self.audio);
         }
+        self.manage_tube(ctx);
         use crate::embed_view::{EmbedView, KEEP_WARM};
         let here = self.current_channel;
         // Leaving the channel stops the player. Its webview is kept (hidden)

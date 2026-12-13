@@ -25,6 +25,7 @@ mod captcha_view;
 #[cfg(feature = "memprof")]
 mod memprof;
 mod embed_view;
+mod tube_player;
 mod video_player;
 mod net_images;
 mod lottie;

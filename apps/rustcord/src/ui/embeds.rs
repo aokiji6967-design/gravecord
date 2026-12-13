@@ -447,22 +447,61 @@ impl RustCord {
             super::paint_cover(ui, rect, p, Rounding::same(rounding));
         }
         if self.embed_playing(key) {
+            // Resolving a YouTube window: the poster alone, with a spinner;
+            // clicking it cancels the request.
+            if crate::tube_player::active_for(key) {
+                egui::Spinner::new().size(32.0).color(Color32::WHITE).paint_at(ui, Rect::from_center_size(rect.center(), vec2(32.0, 32.0)));
+                if ui.interact(rect, ui.id().with(("embed_tube", m.id.0, idx)), Sense::click()).clicked() {
+                    actions.push(UiAction::StopTube);
+                }
+                return;
+            }
+            // The native window is stopped by clicking its embed's pill
+            // again; the webview player is placed over the box instead.
+            if self.tube_player.as_ref().is_some_and(|t| t.key == key) {
+                let (stop, open) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), true, e.url.is_some());
+                if stop {
+                    actions.push(UiAction::StopTube);
+                }
+                if let (true, Some(url)) = (open, &e.url) {
+                    actions.push(UiAction::OpenUrl(url.clone()));
+                }
+                return;
+            }
             self.report_player(ui, key, rect);
             return;
         }
         let src = crate::embed_view::player_src(provider, &v.url);
+        // YouTube plays natively in its own small window (no browser
+        // webview, little RAM); everything else keeps Discord's player.
+        // A YouTube address whose watch page can't be named falls through
+        // to the webview player like any other provider.
+        let watch = crate::tube_player::youtube_watch(provider, &v.url, e.url.as_deref());
         let (play, open) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), src.is_some(), e.url.is_some());
         if let (true, Some(src)) = (play, src) {
-            actions.push(UiAction::PlayEmbed { key, channel: m.channel_id, src, bg: Color32::BLACK });
+            match &watch {
+                Some(w) => actions.push(UiAction::PlayTube {
+                    key,
+                    channel: m.channel_id,
+                    watch: w.clone(),
+                    embed: Some(src),
+                    title: e.title.clone(),
+                }),
+                None => actions.push(UiAction::PlayEmbed { key, channel: m.channel_id, src, bg: Color32::BLACK }),
+            }
         }
         if let (true, Some(url)) = (open, &e.url) {
             actions.push(UiAction::OpenUrl(url.clone()));
         }
     }
 
-    /// Is the provider's player open (or opening) for this embed?
+    /// Is either player open for this embed (the native window or the
+    /// webview), or opening?
     fn embed_playing(&self, key: crate::embed_view::Key) -> bool {
-        self.embed_view.as_ref().is_some_and(|v| v.playing.is_some_and(|(k, _)| k == key)) ||self.embed_request.as_ref().is_some_and(|r| r.key == key)
+        self.tube_player.as_ref().is_some_and(|t| t.key == key)
+            || crate::tube_player::active_for(key)
+            || self.embed_view.as_ref().is_some_and(|v| v.playing.is_some_and(|(k, _)| k == key))
+            || self.embed_request.as_ref().is_some_and(|r| r.key == key)
     }
 
     /// Tell the app where this frame's player box is (it moves the webview
