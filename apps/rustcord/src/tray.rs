@@ -168,9 +168,11 @@ mod linux {
     // Notifications interface on the session bus; dunst, mako and the
     // desktop shells are the servers there. `Notify` shows the popup (the
     // daemon owns its styling, stacking and expiry), and the daemon sends
-    // `NotificationClicked` with the action key "default" when it is
-    // clicked, which is handed to the app as [`TrayAction::Notification`]
-    // exactly like the Windows balloon click.
+    // `ActionInvoked` with the action key "default" to the app that sent
+    // the popup when it is clicked, which is handed on as
+    // [`TrayAction::Notification`] exactly like the Windows balloon click.
+    // (There is no `NotificationClicked` signal in the spec; that name is
+    // libnotify's, and listening for it hears nothing.)
 
     /// The interface, object and destination every server listens on.
     const NOTIFY_DEST: &str = "org.freedesktop.Notifications";
@@ -223,7 +225,7 @@ mod linux {
                     log::info!("notifications: click-jump unavailable (no notification server on the session bus)");
                     return;
                 };
-                let Ok(signals) = proxy.receive_signal("NotificationClicked") else {
+                let Ok(signals) = proxy.receive_signal("ActionInvoked") else {
                     log::info!("notifications: click-jump unavailable (could not listen for clicks)");
                     return;
                 };
