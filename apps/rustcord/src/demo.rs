@@ -28,6 +28,7 @@ const C_RENCORD: u64 = 13;
 const C_LINKS: u64 = 14;
 const C_RUST_VOICE_CAT: u64 = 15;
 const C_HANGOUT: u64 = 16;
+const C_STAGE: u64 = 17;
 /// Many GIFs at once (clips and files), for playback performance.
 const C_GIFS: u64 = 17;
 /// Stickers of every kind, for playback and the sticker popout.
@@ -461,6 +462,9 @@ fn ready() -> Value {
     // A user limit, for Discord's "people / limit" pill on the row.
     let mut hangout = chan(C_HANGOUT, 2, "Hangout", Some(C_RUST_VOICE_CAT), 0);
     hangout["user_limit"] = json!(5);
+    // A second voice channel, so "Move to..." has somewhere to move to.
+    let mut listening = chan(C_STAGE, 2, "listening", Some(C_RUST_VOICE_CAT), 1);
+    listening["user_limit"] = json!(10);
 
     json!({
         "v": 9,
@@ -480,6 +484,7 @@ fn ready() -> Value {
                     chan(C_STICKERS, 0, "stickers", Some(C_RUST_TEXT), 4),
                     chan(C_RUST_VOICE_CAT, 4, "Voice Channels", None, 1),
                     hangout,
+                    listening,
                 ],
             },
             {

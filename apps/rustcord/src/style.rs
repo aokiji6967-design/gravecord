@@ -1236,7 +1236,10 @@ fn scanned_fallbacks() -> &'static [(String, std::path::PathBuf)] {
     SCAN.get_or_init(|| {
         // Most that fit: each is kept mapped for the whole run (see
         // `font_file`), and a lookup walks the fallback list.
-        const LIMIT: usize = 48;
+        // Every NotoSans<Script> face is one file (100-400 KB, and mapped,
+        // not copied), so the limit only bounds the "everything else" tier:
+        // high enough to keep every script Noto ships.
+        const LIMIT: usize = 160;
         // The families `SYSTEM_FALLBACKS` already loads (by any of their
         // paths): scanning would only find the same files again.
         let known_bases: Vec<String> = SYSTEM_FALLBACKS
@@ -1415,11 +1418,31 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
     // Math letters ("𝐑𝐮𝐥𝐞𝐬", U+1D400–1D7FF): none of the fonts above has
     // them on a Mac (Windows gets them from Segoe UI Symbol); STIX Two Math
     // does, and is used for those alone.
-    #[cfg(target_os = "macos")]
-    if let Some(data) = font_file("/System/Library/Fonts/Supplemental/STIXTwoMath.otf") {
-        fonts.font_data.insert("stix-two-math".into(), data.only(math_letters));
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("stix-two-math".into());
+    // (Off Windows) Math letters (𝐑𝐮𝐥𝐞𝐬, U+1D400–1D7FF): none of the
+    // interface fonts has them; a math face, when one is installed, is used
+    // for those alone (Windows gets them from Segoe UI Symbol).
+    #[cfg(not(windows))]
+    {
+        let candidates = [
+            "/usr/share/fonts/opentype/stix/STIXTwoMath-Regular.otf",
+            "/usr/share/fonts/TTF/DejaVuMathTeXGyre.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuMathTeXGyre.ttf",
+            "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+            "/System/Library/Fonts/Supplemental/STIXTwoMath.otf",
+        ];
+        let found = candidates.iter().map(std::path::PathBuf::from).find(|p| p.is_file()).or_else(|| {
+            // Whatever math face the scan came across.
+            scanned_fallbacks()
+                .iter()
+                .find(|(key, _)| key.contains("STIX") || key.contains("Math"))
+                .map(|(_, path)| path.clone())
+        });
+        if let Some(data) = found.as_ref().and_then(|p| font_file(p)) {
+            fonts.font_data.insert("math-letters".into(), data.only(math_letters));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().push("math-letters".into());
+            }
         }
     }
 
@@ -1559,7 +1582,7 @@ fn hebrew_or_arabic(c: char) -> bool {
 }
 
 /// Mathematical Alphanumeric Symbols (bold, italic, script… letters).
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn math_letters(c: char) -> bool {
     matches!(c as u32, 0x1D400..=0x1D7FF)
 }
