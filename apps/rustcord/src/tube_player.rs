@@ -493,8 +493,8 @@ impl TubeSearch {
                     if y > area.bottom() - 14.0 {
                         return;
                     }
-                    let job = egui::epaint::text::LayoutJob::single_section(text.to_string(), font.into());
-                    let g = painter.layout_job(job, color, area.width());
+                    let job = egui::text::LayoutJob::simple(text.to_string(), font, color, area.width());
+                    let g = painter.layout_job(job);
                     painter.galley(egui::pos2(area.left(), y), g.clone(), color);
                     y += g.size().y + 2.0;
                 };
@@ -513,7 +513,7 @@ impl TubeSearch {
     /// player's). A separate viewport from the player's, so searching and
     /// playing stay two windows that can be open at once.
     pub fn show(&mut self, ctx: &egui::Context) {
-        let mut builder = egui::ViewportBuilder::default()
+        let builder = egui::ViewportBuilder::default()
             .with_title(format!("{} — YouTube", crate::i18n::tr("Search")))
             .with_resizable(true)
             .with_inner_size([620.0, 560.0])
@@ -528,7 +528,6 @@ impl TubeSearch {
             }
             egui::CentralPanel::default().show(ctx, |ui| self.draw(ui));
         });
-        let _ = &mut builder;
     }
 
     pub fn viewport_id(&self) -> egui::ViewportId {
