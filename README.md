@@ -649,3 +649,16 @@ against the picture. It now goes through a real GStreamer audio sink
 (`pulsesink`/`pipewiresink`/`alsasink`/`autoaudiosink`), which provides the
 pipeline clock and reports its device latency, so picture, sound, pause and
 seek all run off one clock; mute is the sink's own switch.
+
+Linux desktop notifications (commits `f6664b8`/`7f583de`/`4fa1e47`, Linux
+build run `49136496951`, artifact `16685468888` installed): a DM/mention
+popup is the freedesktop `Notify` call on the session bus (`zbus`, app name
+`RustCord`, themed `rustcord` icon, no actions/hints — the daemon, dunst
+included, owns leaving it alone), so the popup carries no buttons and lives
+or dies by the daemon's own rules, like Vesktop's. The app listens for
+`NotificationClicked` on its own thread and joins the popup's default
+action to the same channel-jump as a Windows balloon click; that listener
+starts whether or not an AppIndicator tray icon could register (no icon on
+GNOME without the extension, notifications still work). The Notify call
+runs on a side thread behind a cached session connection — a missing or
+hung daemon warns in the log instead of stalling the UI thread.
