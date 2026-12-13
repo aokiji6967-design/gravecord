@@ -630,6 +630,10 @@ system-font fallbacks incl. math letters, voice-member Move/Disconnect).
    device (log lines, screenshot), and record the result in the
    maintainer's project README before calling the change done.
 
-Known issue being tracked: Linux inline video can fail with
-"couldn't assemble the pipeline" (`apps/rustcord/src/video_player.rs`);
-see the maintainer README for diagnosis status.
+Fixed 2026-12-13 (commit `045999f`, Linux build run `49081641286`, artifact
+installed): Linux inline video failed with "couldn't assemble the pipeline"
+(`apps/rustcord/src/video_player.rs`) because the GStreamer audio branch
+asked for `audio/x-raw,format=F32` — GStreamer 1.x format names carry the
+byte order (`F32LE`/`F32BE`) — so `audioconvert` never linked and every
+video with a sound track broke. The filter now uses the target's byte
+order, and each pipeline assembly error names the step that failed.
