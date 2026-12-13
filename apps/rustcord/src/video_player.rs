@@ -544,6 +544,23 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
     });
 }
 
+/// Load GStreamer ahead of time, on a side thread, so the first video
+/// (a YouTube window starting right after yt-dlp answers) does not pay
+/// the library's own start-up cost at the worst moment. Once per run.
+pub fn warm_gst() {
+    #[cfg(target_os = "linux")]
+    {
+        static WARMED: std::sync::Once = std::sync::Once::new();
+        WARMED.call_once(|| {
+            let _ = std::thread::Builder::new().name("rustcord-gst-warm".into()).spawn(|| {
+                if let Err(e) = gstreamer_backend::init() {
+                    log::warn!("video: {e}");
+                }
+            });
+        });
+    }
+}
+
 /// The sound has no thread of its own on Linux: the pipeline `play_once`
 /// builds plays it through the system's audio output, on the same clock as
 /// the picture. What is worth doing ahead of that is loading GStreamer

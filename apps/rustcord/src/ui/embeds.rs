@@ -199,19 +199,21 @@ fn merged(embeds: &[Embed]) -> Vec<(usize, &Embed, Vec<&EmbedMedia>)> {
 
 /// Discord's play pill on a video poster (48 px tall, black at 60 %): a
 /// play icon and, with `external`, an open-in-browser icon; each dims until
-/// hovered. Returns (play clicked, open clicked).
-fn play_pill(ui: &mut Ui, center: egui::Pos2, id: egui::Id, play: bool, external: bool) -> (bool, bool) {
+/// hovered. Returns (play clicked, open clicked, play hovered).
+fn play_pill(ui: &mut Ui, center: egui::Pos2, id: egui::Id, play: bool, external: bool) -> (bool, bool, bool) {
     let w = 24.0 + if play { 24.0 } else { 0.0 } + if external { 24.0 } else { 0.0 } + if play && external { 6.0 } else { 0.0 };
     let pill = Rect::from_center_size(center, vec2(w, 48.0));
     ui.painter().rect_filled(pill, 24.0, Color32::from_black_alpha(153));
     let mut x = pill.left() + 12.0;
     let mut clicked = (false, false);
+    let mut play_hovered = false;
     let button = |ui: &mut Ui, x: f32, glyph: &str, size: f32, key: &str, tip: &str| -> bool {
         let r = Rect::from_min_size(pos2(x, pill.top() + 12.0), vec2(24.0, 24.0));
         let resp = ui.interact(r, id.with(key), Sense::click());
         let color = Color32::WHITE.gamma_multiply(if resp.hovered() { 1.0 } else { 0.6 });
         if key == "play" {
             if resp.hovered() {
+                play_hovered = true;
                 hint_player(ui.ctx());
             }
             play_triangle(ui.painter(), r.center(), size, color);
@@ -227,7 +229,7 @@ fn play_pill(ui: &mut Ui, center: egui::Pos2, id: egui::Id, play: bool, external
     if external {
         clicked.1 = button(ui, x, EXTERNAL, 18.0, "open", "Open in Browser");
     }
-    clicked
+    (clicked.0, clicked.1, play_hovered)
 }
 
 /// The pointer is on something that opens a provider's player: tell the app
@@ -459,7 +461,7 @@ impl RustCord {
             // The native window is stopped by clicking its embed's pill
             // again; the webview player is placed over the box instead.
             if self.tube_player.as_ref().is_some_and(|t| t.key == key) {
-                let (stop, open) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), true, e.url.is_some());
+                let (stop, open, _) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), true, e.url.is_some());
                 if stop {
                     actions.push(UiAction::StopTube);
                 }
@@ -477,7 +479,15 @@ impl RustCord {
         // A YouTube address whose watch page can't be named falls through
         // to the webview player like any other provider.
         let watch = crate::tube_player::youtube_watch(provider, &v.url, e.url.as_deref());
-        let (play, open) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), src.is_some(), e.url.is_some());
+        let (play, open, pill_hovered) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), src.is_some(), e.url.is_some());
+        // Resting on this pill: the app prefetches a YouTube video's
+        // streams in the background (after the same rest the webview
+        // warm-up waits for), so the click plays at once.
+        if pill_hovered {
+            if let Some(w) = &watch {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("tube_hint_watch"), w.clone()));
+            }
+        }
         if let (true, Some(src)) = (play, src) {
             match &watch {
                 Some(w) => actions.push(UiAction::PlayTube {

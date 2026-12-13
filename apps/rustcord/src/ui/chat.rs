@@ -1326,6 +1326,10 @@ impl RustCord {
                     t.close();
                 }
                 self.tube_player = None;
+                // The window opens at once (spinner): the extraction —
+                // the slow step — happens behind it, and on a hover
+                // prefetch it is already done by the time of the click.
+                self.tube_player = Some(crate::tube_player::TubePlayer::pending(key, channel, watch.clone(), embed.clone(), title.clone()));
                 crate::tube_player::start(crate::tube_player::TubeRequest { key, channel, watch, embed, title });
                 self.toast(crate::i18n::tr("Loading the video…"), false);
             }

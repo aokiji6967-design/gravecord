@@ -17,8 +17,10 @@
 //! another player taking over).
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Rect, Sense};
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, Duration};
 
 /// What the click asked for: which embed, and the video to play.
 pub struct TubeRequest {
@@ -95,11 +97,20 @@ pub fn take_outcome() -> Option<(crate::embed_view::Key, discord::model::Id, Str
 /// dropped: its thread finishes unused, and closing its window (if one
 /// opened) is the caller's business.
 pub fn start(req: TubeRequest) {
+    // Already resolved (a hover prefetch, or an earlier play of this
+    // embed): hand the streams over at once, no yt-dlp round-trip.
+    let cached = cache_get(&req.watch);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     {
         let mut g = slot().lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(Job { rx, key: req.key, channel: req.channel, watch: req.watch.clone(), embed: req.embed.clone(), title: req.title.clone() });
     }
+    if let Some(c) = cached {
+        log::info!("tube player: streams already resolved for {}", req.watch);
+        let _ = tx.send(c.into_outcome());
+        return;
+    }
+    crate::video_player::warm_gst();
     let watch = req.watch;
     let _ = std::thread::Builder::new().name("rustcord-tube".into()).spawn(move || {
         let _ = tx.send(resolve(&watch));
@@ -112,6 +123,86 @@ pub fn cancel() {
     if let Ok(mut g) = slot().lock() {
         *g = None;
     }
+}
+
+/// A resolved stream set kept for replays: YouTube's signed addresses
+/// stay valid for a while, so a second play of the same embed (or a
+/// hover-then-click) need not ask yt-dlp again.
+#[derive(Clone)]
+enum Cached {
+    Native(String),
+    Pair(String, String),
+}
+
+impl Cached {
+    fn into_outcome(self) -> TubeOutcome {
+        match self {
+            Cached::Native(u) => TubeOutcome::Native(u),
+            Cached::Pair(v, a) => TubeOutcome::NativePair { video: v, audio: a },
+        }
+    }
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Cached)>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, (Instant, Cached)>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(watch: &str) -> Option<Cached> {
+    let mut g = cache().lock().ok()?;
+    g.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(3600));
+    g.get(watch).map(|(_, c)| c.clone())
+}
+
+fn cache_put(watch: &str, out: &TubeOutcome) {
+    let c = match out {
+        TubeOutcome::Native(u) => Cached::Native(u.clone()),
+        TubeOutcome::NativePair { video, audio } => Cached::Pair(video.clone(), audio.clone()),
+        _ => return,
+    };
+    if let Ok(mut g) = cache().lock() {
+        g.insert(watch.to_string(), (Instant::now(), c));
+    }
+}
+
+/// Which watch page a hover prefetch is resolving (one at a time).
+static PREFETCHING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn prefetching() -> &'static Mutex<Option<String>> {
+    PREFETCHING.get_or_init(|| Mutex::new(None))
+}
+
+/// The pointer is resting on this embed's play button: resolve its
+/// streams now, in the background, so the click that follows finds them
+/// ready (yt-dlp's extraction is the slow step — seconds — and it can
+/// overlap the hover). Also warms GStreamer, the other slow first step.
+/// A resolution already running for a click is never disturbed, and a
+/// hover never starts a second one for the same video.
+pub fn prefetch(watch: &str) {
+    crate::video_player::warm_gst();
+    if cache_get(watch).is_some() || active() {
+        return;
+    }
+    {
+        let Ok(mut g) = prefetching().lock() else { return };
+        if g.as_deref() == Some(watch) {
+            return;
+        }
+        *g = Some(watch.to_string());
+    }
+    let watch = watch.to_string();
+    let _ = std::thread::Builder::new().name("rustcord-tube-prefetch".into()).spawn(move || {
+        let out = resolve(&watch);
+        if let Ok(mut g) = prefetching().lock() {
+            if g.as_deref() == Some(watch.as_str()) {
+                *g = None;
+            }
+        }
+        if matches!(out, TubeOutcome::Native(_) | TubeOutcome::NativePair { .. }) {
+            log::info!("tube player: prefetched {watch}");
+        }
+    });
 }
 
 /// A YouTube embed's watch page, when it is one: from the video address
@@ -216,6 +307,7 @@ fn which_in_path(name: &str) -> Option<String> {
 /// (extraction takes a second or two); failures come back as data, never
 /// panics, and the caller decides what to tell the user.
 fn resolve(watch: &str) -> TubeOutcome {
+    let t0 = Instant::now();
     let Some(exe) = yt_dlp() else { return TubeOutcome::Webview };
     // A muxed mp4 first (one address does picture and sound, the cheap
     // path), then a demuxed pair capped at 720p — past that the player
@@ -245,11 +337,14 @@ fn resolve(watch: &str) -> TubeOutcome {
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let urls: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    match urls.as_slice() {
+    let out = match urls.as_slice() {
         [one] => TubeOutcome::Native((*one).to_string()),
         [video, audio, ..] => TubeOutcome::NativePair { video: (*video).to_string(), audio: (*audio).to_string() },
         _ => TubeOutcome::Failed(Some(crate::i18n::tr("yt-dlp found no streams for this video.").to_string())),
-    }
+    };
+    log::info!("tube player: resolved {watch} in {} ms", t0.elapsed().as_millis());
+    cache_put(watch, &out);
+    out
 }
 
 /// The pop-out window's player: one native video player (a demuxed pair,
@@ -263,7 +358,10 @@ pub struct TubePlayer {
     /// The embed's own address, when it had one.
     pub embed: Option<String>,
     title: Option<String>,
-    player: crate::video_player::VideoPlayer,
+    /// `None` until the streams resolve: the window opens at once (with
+    /// a spinner) and the player starts the moment they arrive.
+    player: Option<crate::video_player::VideoPlayer>,
+    muted: bool,
     /// The window asked to close (its ✕), or was closed from the chat side.
     closing: bool,
     /// The user has resized the window: stop re-telling it the initial size.
@@ -292,11 +390,47 @@ impl TubePlayer {
             watch,
             embed,
             title,
-            player: crate::video_player::VideoPlayer::start_pair(ctx, video, audio, false),
+            player: Some(crate::video_player::VideoPlayer::start_pair(ctx, video, audio, false)),
+            muted: false,
             closing: false,
             sized: false,
             open_url: None,
         }
+    }
+
+    /// A window before its streams resolve: shown at once with a
+    /// spinner, so the click feels instant; `set_urls` starts the
+    /// player when yt-dlp answers.
+    pub fn pending(
+        key: crate::embed_view::Key,
+        channel: discord::model::Id,
+        watch: String,
+        embed: Option<String>,
+        title: Option<String>,
+    ) -> Self {
+        Self {
+            key,
+            channel,
+            watch,
+            embed,
+            title,
+            player: None,
+            muted: false,
+            closing: false,
+            sized: false,
+            open_url: None,
+        }
+    }
+
+    /// Streams arrived: start (or restart) the player (`audio: None` is
+    /// one muxed stream address).
+    pub fn set_urls(&mut self, ctx: &egui::Context, video: String, audio: Option<String>) {
+        self.player = Some(crate::video_player::VideoPlayer::start_pair(ctx, video, audio, self.muted));
+    }
+
+    /// No player yet: still resolving.
+    pub fn is_pending(&self) -> bool {
+        self.player.is_none()
     }
 
     /// Did the user close the window (or was it closed from the chat side)?
@@ -317,12 +451,18 @@ impl TubePlayer {
 
     /// The playing state, for the embed pill (toggle/stop from the chat).
     pub fn state(&self) -> crate::video_player::VideoState {
-        self.player.state()
+        match &self.player {
+            Some(p) => p.state(),
+            // Resolving: the window's spinner (and the embed's) show.
+            None => crate::video_player::VideoState { playing: false, loading: true, position: 0.0, duration: None, error: None },
+        }
     }
 
     /// Play / pause (a finished video starts over), like the inline player.
     pub fn toggle(&mut self) {
-        self.player.toggle();
+        if let Some(p) = &mut self.player {
+            p.toggle();
+        }
     }
 
     pub fn viewport_id(&self) -> egui::ViewportId {
@@ -342,8 +482,8 @@ impl TubePlayer {
         let bar_h = 36.0;
         let pic = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - bar_h));
         // The picture, shown when its time comes on the pipeline's clock.
-        let st = self.player.state();
-        match (&self.player.texture, &st.error) {
+        let st = self.state();
+        match (self.player.as_ref().and_then(|p| p.texture.as_ref()), &st.error) {
             (Some(tex), _) => {
                 let ts = tex.size_vec2();
                 let scale = (pic.width() / ts.x).min(pic.height() / ts.y);
@@ -369,8 +509,8 @@ impl TubePlayer {
             if st.error.is_some() {
                 self.open_url = Some(self.open_target());
                 self.closing = true;
-            } else {
-                self.player.toggle();
+            } else if let Some(p) = &mut self.player {
+                p.toggle();
             }
         }
 
@@ -384,7 +524,7 @@ impl TubePlayer {
         let play_hovered = play_b.hovered();
         play_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(play_tip));
         if play_clicked {
-            self.player.toggle();
+            self.toggle();
         }
         let open_r = Rect::from_min_size(egui::pos2(bar.right() - 72.0, bar.top()), egui::vec2(bar_h, bar_h));
         let open_b = ui.interact(open_r, ui.id().with("tube-open"), Sense::click());
@@ -393,7 +533,7 @@ impl TubePlayer {
         open_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open in Browser"));
         let mute_r = Rect::from_min_size(egui::pos2(bar.right() - 36.0, bar.top()), egui::vec2(bar_h, bar_h));
         let mute_b = ui.interact(mute_r, ui.id().with("tube-mute"), Sense::click());
-        let mute_tip = if self.player.muted { "Unmute" } else { "Mute" };
+        let mute_tip = if self.muted { "Unmute" } else { "Mute" };
         let mute_clicked = mute_b.clicked();
         let mute_hovered = mute_b.hovered();
         mute_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(mute_tip));
@@ -408,7 +548,10 @@ impl TubePlayer {
             self.closing = true;
         }
         if mute_clicked {
-            self.player.toggle_mute();
+            self.muted = !self.muted;
+            if let Some(p) = &mut self.player {
+                p.toggle_mute();
+            }
         }
         let total = st.duration.map(crate::video_player::fmt_time).unwrap_or_else(|| "-:--".into());
         let time = format!("{} / {}", crate::video_player::fmt_time(st.position), total);
@@ -437,13 +580,15 @@ impl TubePlayer {
             }
             if sr.clicked() || sr.drag_stopped() {
                 if let Some(p) = sr.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
-                    self.player.seek(at(p.x));
+                    if let Some(pl) = &mut self.player {
+                        pl.seek(at(p.x));
+                    }
                 }
             }
             sr.on_hover_cursor(CursorIcon::PointingHand);
         }
         paint_btn(open_r, "\u{E8A7}", 15.0, open_hovered);
-        let mg = if self.player.muted { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
+        let mg = if self.muted { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
         paint_btn(mute_r, mg, 17.0, mute_hovered);
     }
 
@@ -453,11 +598,13 @@ impl TubePlayer {
         if self.closing {
             return;
         }
-        self.player.pump(ctx, audio);
+        if let Some(p) = &mut self.player {
+            p.pump(ctx, audio);
+        }
         // Keep repainting while a picture is moving, or an idle-repaint
         // app leaves it frozen mid-video. Paused, the next interaction
         // (or `pump`'s own repaint) is enough.
-        let st = self.player.state();
+        let st = self.state();
         if st.playing || st.loading {
             ctx.request_repaint();
         }

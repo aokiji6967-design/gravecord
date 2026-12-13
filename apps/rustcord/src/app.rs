@@ -4162,25 +4162,48 @@ impl RustCord {
     /// close it when its window was shut, its video failed, or the channel
     /// changed under it.
     fn manage_tube(&mut self, ctx: &egui::Context) {
+        // While streams resolve, look back soon and often: the outcome
+        // is picked up the moment it lands instead of at the next
+        // unrelated repaint (which made the window feel seconds late).
+        if crate::tube_player::active() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         // A resolution that finished: open its window, hand it to the
         // webview player, or tell the user.
         if let Some((key, channel, watch, embed, title, out)) = crate::tube_player::take_outcome() {
             match out {
                 crate::tube_player::TubeOutcome::Native(url) => {
                     log::info!("tube player: native window for {watch}");
-                    if let Some(t) = &mut self.tube_player {
-                        t.close();
+                    // The click already opened a pending window: start
+                    // its player in place (keeping its place and size).
+                    if self.tube_player.as_ref().is_some_and(|t| t.key == key && t.is_pending()) {
+                        if let Some(t) = &mut self.tube_player {
+                            t.set_urls(ctx, url, None);
+                        }
+                    } else {
+                        if let Some(t) = &mut self.tube_player {
+                            t.close();
+                        }
+                        self.tube_player = Some(crate::tube_player::TubePlayer::new(ctx, key, channel, watch, embed, title, url, None));
                     }
-                    self.tube_player = Some(crate::tube_player::TubePlayer::new(ctx, key, channel, watch, embed, title, url, None));
                 }
                 crate::tube_player::TubeOutcome::NativePair { video, audio } => {
                     log::info!("tube player: native window (pair) for {watch}");
-                    if let Some(t) = &mut self.tube_player {
-                        t.close();
+                    if self.tube_player.as_ref().is_some_and(|t| t.key == key && t.is_pending()) {
+                        if let Some(t) = &mut self.tube_player {
+                            t.set_urls(ctx, video, Some(audio));
+                        }
+                    } else {
+                        if let Some(t) = &mut self.tube_player {
+                            t.close();
+                        }
+                        self.tube_player = Some(crate::tube_player::TubePlayer::new(ctx, key, channel, watch, embed, title, video, Some(audio)));
                     }
-                    self.tube_player = Some(crate::tube_player::TubePlayer::new(ctx, key, channel, watch, embed, title, video, Some(audio)));
                 }
                 crate::tube_player::TubeOutcome::Webview => {
+                    if self.tube_player.as_ref().is_some_and(|t| t.key == key && t.is_pending()) {
+                        self.tube_player = None;
+                    }
                     if let Some(src) = &embed {
                         log::info!("tube player: no yt-dlp here; webview player for {watch}");
                         if let Some(v) = &mut self.embed_view {
@@ -4191,6 +4214,9 @@ impl RustCord {
                     }
                 }
                 crate::tube_player::TubeOutcome::Failed(msg) => {
+                    if self.tube_player.as_ref().is_some_and(|t| t.key == key && t.is_pending()) {
+                        self.tube_player = None;
+                    }
                     if let Some(src) = &embed {
                         log::info!("tube player: extraction failed for {watch}; webview player");
                         if let Some(v) = &mut self.embed_view {
@@ -4268,6 +4294,14 @@ impl RustCord {
         let now = ctx.input(|i| i.time);
         let warm_id = egui::Id::new("embed_view_warm");
         let hovered = ctx.data(|d| d.get_temp::<(u64, f64)>(warm_id)).is_some_and(|(p, since)| p == pass && now - since >= 0.1);
+        // The pointer rests on a YouTube play button: resolve its
+        // streams in the background now, so the click finds them ready.
+        if hovered {
+            if let Some(watch) = ctx.data(|d| d.get_temp::<String>(egui::Id::new("tube_hint_watch"))) {
+                crate::tube_player::prefetch(&watch);
+                ctx.data_mut(|d| d.remove::<String>(egui::Id::new("tube_hint_watch")));
+            }
+        }
         if hovered && self.embed_view.is_none() && self.embed_request.is_none() {
             let t = Instant::now();
             match EmbedView::warm(frame) {
