@@ -692,14 +692,12 @@ impl TubePlayer {
         let open_hovered = open_b.hovered();
         open_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open in Browser"));
         let mute_b = ui.interact(mute_r, ui.id().with("tube-mute"), Sense::click());
-        let mute_tip_owned;
-        let mute_tip: &str = if self.muted || self.volume <= 0.0 {
-            mute_tip_owned = crate::i18n::tr("Unmute");
-            &mute_tip_owned
+        let mute_tip_owned: String = if self.muted || self.volume <= 0.0 {
+            crate::i18n::tr("Unmute").to_string()
         } else {
-            mute_tip_owned = format!("{}: {:.0}%", crate::i18n::tr("Volume"), self.volume * 100.0);
-            &mute_tip_owned
+            format!("{}: {:.0}%", crate::i18n::tr("Volume"), self.volume * 100.0)
         };
+        let mute_tip: &str = &mute_tip_owned;
         let mute_clicked = mute_b.clicked();
         let mute_hovered = mute_b.hovered();
         mute_b.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(mute_tip));

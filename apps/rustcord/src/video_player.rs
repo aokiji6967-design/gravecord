@@ -17,7 +17,7 @@
 
 use crate::audio::AudioPlayer;
 use eframe::egui::{self, ColorImage};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::mpsc::sync_channel;
 #[cfg(windows)]
@@ -63,7 +63,7 @@ struct Ctl {
     muted: AtomicBool,
     /// The player's volume (0-1, f32 bits): the level the sound output
     /// plays at while not muted.
-    volume: AtomicU64,
+    volume: AtomicU32,
     /// Position (seconds) the picture should jump to.
     seek: Mutex<Option<f64>>,
     /// Bumped on every seek: sound decoded for an older position is dropped.
@@ -760,7 +760,7 @@ mod gstreamer_backend {
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use gstreamer_video as gst_video;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
