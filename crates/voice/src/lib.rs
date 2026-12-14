@@ -839,6 +839,8 @@ struct StreamInner {
     worker: Mutex<Option<screen::Worker>>,
     preview: video_receive::VideoSink,
     preview_wanted: Arc<AtomicBool>,
+    /// Your own share audio playback percentage, 0..=200 (0 = don't hear yourself).
+    volume: Arc<AtomicU16>,
 }
 impl StreamInner {
     fn stop_worker(&self) {
@@ -868,6 +870,14 @@ impl StreamHandle {
     /// before sending and keyframes viewers requested. Zeros until capture starts.
     pub fn stats(&self) -> StreamStats {
         self.inner.preview.stats.snapshot()
+    }
+    /// Your own share audio volume, `0.0..=2.0` (1.0 is unchanged; 0.0 hears nothing).
+    /// Non-finite values are ignored. Only heard while the call runs.
+    pub fn set_volume(&self, volume: f32) {
+        if volume.is_finite() {
+            let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+            self.inner.volume.store(percent, Ordering::Relaxed);
+        }
     }
 }
 impl Drop for StreamHandle {
@@ -941,14 +951,23 @@ impl VoiceHandle {
         let (stopper, mut stop) = Stopper::new();
         let preview = video_receive::Output::new(wake);
         let preview_wanted = Arc::new(AtomicBool::new(true));
+        let volume = Arc::new(AtomicU16::new(0));
         let inner = Arc::new(StreamInner {
             stopper,
             worker: Mutex::new(None),
             preview: preview.clone(),
             preview_wanted: preview_wanted.clone(),
+            volume: volume.clone(),
         });
         let supervisor = inner.clone();
         let identity = self.shared.identity.clone();
+        // Your own share audio plays back through a running call, like a watched stream.
+        let (monitor, monitor_registration) = if self.shared.running() {
+            let (send, registration) = self.shared.streams.register(volume);
+            (Some(send), Some(registration))
+        } else {
+            (None, None)
+        };
         rt.spawn(async move {
             let work = async {
                 let url = transport::endpoint(&cfg.endpoint)?;
@@ -985,7 +1004,7 @@ impl VoiceHandle {
                         identity,
                         Some(video),
                         None,
-                        None,
+                        monitor,
                         move |status| forward_stream(status, &emitter, &connected),
                         url,
                         false,
@@ -998,6 +1017,7 @@ impl VoiceHandle {
                 result = work => result,
                 _ = &mut stop => Ok(()),
             };
+            drop(monitor_registration);
             supervisor.stop_worker();
             let reason = if supervisor.stopper.stopping() {
                 None

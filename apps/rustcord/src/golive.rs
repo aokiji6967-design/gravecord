@@ -529,9 +529,19 @@ impl RustCord {
 
     /// The backend started a stream connection: keep its handle.
     pub fn on_stream_handle(&mut self, gen: u64, own: Option<Arc<voice::StreamHandle>>, watch: Option<Arc<voice::WatchHandle>>) {
+        let own_volume = if self.voice_ui.prefs.listen_to_stream {
+            Some(self.voice_ui.prefs.own_stream_volume / 100.0)
+        } else {
+            None
+        };
         match (own, watch) {
             (Some(h), _) => match self.go_live.as_mut().filter(|g| g.gen == gen) {
-                Some(g) => g.handle = Some(h),
+                Some(g) => {
+                    if let Some(v) = own_volume {
+                        h.set_volume(v);
+                    }
+                    g.handle = Some(h);
+                }
                 None => h.stop(),
             },
             (_, Some(h)) => match self.watching.iter_mut().find(|w| w.gen == gen) {

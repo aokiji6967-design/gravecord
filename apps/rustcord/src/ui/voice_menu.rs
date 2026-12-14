@@ -81,6 +81,7 @@ enum Act {
     OutputVolume(f32, bool),
     ToggleDeafen,
     ListenToMic,
+    ListenToStream,
     Sensitivity(f32, bool),
     Settings,
     Invite,
@@ -366,6 +367,7 @@ impl RustCord {
         let iso = self.voice_ui.prefs.voice_isolation;
         let custom = self.voice_ui.prefs.custom_profile;
         let listen = self.voice_ui.prefs.listen_to_mic;
+        let listen_stream = self.voice_ui.prefs.listen_to_stream;
         let sens = self.voice_ui.prefs.input_sensitivity.clamp(-70.0, 0.0);
         let mut in_vol = self.voice_ui.prefs.input_volume;
         let mut out_vol = self.voice_ui.prefs.output_volume;
@@ -507,6 +509,16 @@ impl RustCord {
                                 }
                                 if r.clicked() {
                                     acts.push(Act::ListenToMic);
+                                }
+                            }
+                            if kind != VoiceMenuKind::Output {
+                                let r = check_row(ui, &t, "Hear my stream audio", listen_stream)
+                                    .on_hover_text(crate::i18n::tr("Hear your own screen share's audio while you're sharing."));
+                                if r.hovered() {
+                                    clear_sub = true;
+                                }
+                                if r.clicked() {
+                                    acts.push(Act::ListenToStream);
                                 }
                             }
                             let r = item_row(ui, &t, Some(icon::SETTINGS), "Voice Settings", false);
@@ -748,6 +760,14 @@ impl RustCord {
                 Act::ListenToMic => {
                     self.voice_ui.prefs.listen_to_mic = !self.voice_ui.prefs.listen_to_mic;
                     self.voice_ui.changed();
+                }
+                Act::ListenToStream => {
+                    self.voice_ui.prefs.listen_to_stream = !self.voice_ui.prefs.listen_to_stream;
+                    self.voice_ui.changed();
+                    if let Some(g) = &self.go_live && let Some(h) = &g.handle {
+                        let v = if self.voice_ui.prefs.listen_to_stream { self.voice_ui.prefs.own_stream_volume / 100.0 } else { 0.0 };
+                        h.set_volume(v);
+                    }
                 }
                 Act::Settings => {
                     self.settings_tab = SettingsTab::VoiceVideo;

@@ -188,6 +188,10 @@ pub struct VoicePrefs {
     pub echo_cancellation: bool,
     /// "Listen to Microphone": hear your own microphone while a call captures it.
     pub listen_to_mic: bool,
+    /// "Hear my stream audio": hear your own Go Live share audio while you share.
+    pub listen_to_stream: bool,
+    /// Volume of your own share audio when the toggle above is on, 0–200 %.
+    pub own_stream_volume: f32,
     /// Input sensitivity: the level (dBFS, -70 to 0) above which your microphone is sent.
     pub input_sensitivity: f32,
     /// Chimes on mute, deafen, join and leave (Discord's "Sounds").
@@ -233,6 +237,8 @@ impl Default for VoicePrefs {
             automatic_gain_control: true,
             echo_cancellation: true,
             listen_to_mic: false,
+            listen_to_stream: false,
+            own_stream_volume: 100.0,
             input_sensitivity: voice::SPEAKING_THRESHOLD_DB,
             sounds: true,
             user_volumes: Default::default(),

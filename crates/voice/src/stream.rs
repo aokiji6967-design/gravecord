@@ -763,6 +763,12 @@ pub(crate) async fn run_stream(
                     let socket = udp.as_ref().ok_or("Missing stream UDP socket")?;
                     udp_failures.send(socket, &crypto.seal_soundshare(&header, &data)?, "Stream audio UDP send failed")?;
                     audio_sequence = audio_sequence.wrapping_add(1);
+                    // Hear your own share (opt-in volume on the handle): the same PCM,
+                    // downmixed stereo to the call's mono frame, never stalls this loop.
+                    if let Some(monitor) = &audio {
+                        let samples = std::array::from_fn(|i| (frame[2 * i] + frame[2 * i + 1]) * 0.5);
+                        let _ = monitor.try_send(PlaybackFrame { samples, presentation: None });
+                    }
                 }
                 audio_timestamp = audio_timestamp.wrapping_add(960);
             }

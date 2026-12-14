@@ -80,7 +80,7 @@ const TICK_MS: u64 = 33;
 /// clips it scrolls past for a frame or two: each one's decode (several MB,
 /// up to a second of a decoder thread) went ahead, queued in front of the
 /// clips that stayed on screen, and was thrown away ten seconds later.
-const SETTLE: Duration = Duration::from_millis(100);
+const SETTLE: Duration = Duration::from_millis(35);
 /// A clip that hasn't played for this long (scrolled away, no longer hovered,
 /// or RustCord isn't the focused window) gives its frames back and keeps only
 /// the first, as its still. Its file is in the image cache (memory, then
@@ -653,10 +653,10 @@ static LOADER: OnceLock<Arc<VideoLoader>> = OnceLock::new();
 pub fn install(ctx: &egui::Context) {
     let loader = LOADER.get_or_init(|| Arc::new(VideoLoader::default())).clone();
     let _ = CTX.set(ctx.clone());
-    // Two decode threads for all animations (not a thread per GIF).
+    // Four decode threads for all animations (not a thread per GIF).
     let (tx, rx) = std::sync::mpsc::channel::<(String, Arc<[u8]>)>();
     let rx = Arc::new(Mutex::new(rx));
-    for i in 0..2 {
+    for i in 0..4 {
         let (rx, ctx) = (rx.clone(), ctx.clone());
         let _ = std::thread::Builder::new().name(format!("rustcord-anim-{i}")).spawn(move || loop {
             let job = rx.lock().ok().and_then(|r| r.recv().ok());
@@ -758,6 +758,16 @@ fn clip_source(key: &str) -> &str {
 
 /// The clip could not be decoded (a codec Windows doesn't have, a broken file).
 pub fn failed(url: &str) -> bool {
+    // Off Windows an MP4 clip has no decoder here at all (see `decode_mp4`):
+    // asking for its frames would only stall on the still, so say so at once
+    // and let the caller fall back to the GIF still without the wait.
+    #[cfg(not(windows))]
+    if url.split(['?', '#']).next().is_some_and(|p| {
+        let p = p.to_ascii_lowercase();
+        p.ends_with(".mp4") || p.ends_with(".mov") || p.ends_with(".m4v") || p.ends_with(".webm")
+    }) {
+        return true;
+    }
     let Some(loader) = LOADER.get() else { return false };
     loader.clips.lock().is_ok_and(|c| matches!(c.get(clip_key(url).as_ref()), Some(State::Failed(_))))
 }
