@@ -119,6 +119,12 @@ struct StreamAudio {
     pending: Vec<f32>,
     speaking: bool,
     last_tick: Instant,
+    // Diagnostics (Go Live audio hunt): why frames do or do not reach the encoder.
+    diag_chunks: u64,
+    diag_dropped_epoch: u64,
+    diag_dropped_shape: u64,
+    diag_frames: u64,
+    diag_last: Instant,
 }
 impl StreamAudio {
     fn clear(&mut self) {
@@ -138,9 +144,11 @@ impl StreamAudio {
             self.clear();
         }
         // Snapshot the queue length: a busy capture producer cannot starve signaling.
-        for _ in 0..source.len().min(source.max_capacity()) {
+        let queued = source.len();
+        for _ in 0..queued.min(source.max_capacity()) {
             let Ok(chunk) = source.try_recv() else { break };
             if chunk.epoch != epoch {
+                self.diag_dropped_epoch += 1;
                 continue;
             }
             let chunk = chunk.samples;
@@ -150,8 +158,10 @@ impl StreamAudio {
                 || !chunk.len().is_multiple_of(2)
                 || !chunk.iter().all(|sample| sample.is_finite())
             {
+                self.diag_dropped_shape += 1;
                 continue;
             }
+            self.diag_chunks += 1;
             let chunk = &chunk[chunk.len().saturating_sub(STREAM_AUDIO_PENDING)..];
             let excess = (self.pending.len() + chunk.len()).saturating_sub(STREAM_AUDIO_PENDING);
             self.pending.drain(..excess);
@@ -163,6 +173,11 @@ impl StreamAudio {
         }
         let frame = std::array::from_fn(|i| self.pending[i]);
         self.pending.drain(..STREAM_AUDIO_FRAME);
+        self.diag_frames += 1;
+        if self.diag_last.elapsed() >= Duration::from_secs(5) {
+            self.diag_last = Instant::now();
+            log::info!("Go Live audio diag: mixer chunks={} frames={} dropped_epoch={} dropped_shape={} pending={} enabled={} queue={queued}", self.diag_chunks, self.diag_frames, self.diag_dropped_epoch, self.diag_dropped_shape, self.pending.len(), enabled);
+        }
         Some(frame)
     }
 }
@@ -422,6 +437,11 @@ pub(crate) async fn run_stream(
                 pending: Vec::with_capacity(STREAM_AUDIO_PENDING),
                 speaking: false,
                 last_tick: Instant::now(),
+                diag_chunks: 0,
+                diag_dropped_epoch: 0,
+                diag_dropped_shape: 0,
+                diag_frames: 0,
+                diag_last: Instant::now(),
             })
         }
         None => None,
@@ -762,6 +782,9 @@ pub(crate) async fn run_stream(
                     let crypto = encryption.as_mut().ok_or("Missing stream transport key")?;
                     let socket = udp.as_ref().ok_or("Missing stream UDP socket")?;
                     udp_failures.send(socket, &crypto.seal_soundshare(&header, &data)?, "Stream audio UDP send failed")?;
+                    if shared.diag_frames == 1 || shared.diag_frames % 500 == 0 {
+                        log::info!("Go Live audio diag: sent frame={} opus_len={length} seq={audio_sequence} ts={audio_timestamp} ssrc={audio_ssrc}", shared.diag_frames);
+                    }
                     audio_sequence = audio_sequence.wrapping_add(1);
                     // Hear your own share (opt-in volume on the handle): the same PCM,
                     // downmixed stereo to the call's mono frame, never stalls this loop.

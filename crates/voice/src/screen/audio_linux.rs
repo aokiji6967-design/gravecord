@@ -101,6 +101,11 @@ fn run(
     )
     .map_err(|_| CONNECT_FAILED)?;
     let mut chunk = vec![0u8; CHUNK_BYTES];
+    // Diagnostics (Go Live audio hunt): prove reads, levels and handoff.
+    let mut diag_reads: u64 = 0;
+    let mut diag_sent: u64 = 0;
+    let mut diag_peak: f32 = 0.0;
+    let mut diag_last = std::time::Instant::now();
     while !stopping.load(Ordering::Acquire) && !send.is_closed() {
         // Blocks until a chunk is in: the monitor delivers silence when the
         // desktop is quiet, so this stays at the pace of the mix itself.
@@ -119,8 +124,26 @@ fn run(
         if samples.len() > MAX_AUDIO_SAMPLES {
             continue;
         }
-        let _ = send.try_send(AudioChunk { samples, epoch: audio_epoch.load(Ordering::Acquire) });
+        diag_reads += 1;
+        for s in &samples {
+            let a = s.abs();
+            if a > diag_peak {
+                diag_peak = a;
+            }
+        }
+        match send.try_send(AudioChunk { samples, epoch: audio_epoch.load(Ordering::Acquire) }) {
+            Ok(()) => diag_sent += 1,
+            Err(error) => {
+                log::info!("Go Live audio diag: capture try_send failed ({error:?}); reads={diag_reads} sent={diag_sent} peak={diag_peak:.4}");
+                diag_sent += 1; // count attempts; failure is in the message
+            }
+        }
+        if diag_last.elapsed() >= Duration::from_secs(5) {
+            diag_last = std::time::Instant::now();
+            log::info!("Go Live audio diag: capture reads={diag_reads} sent={diag_sent} peak={diag_peak:.4} ready={}", ready.load(Ordering::Acquire));
+        }
     }
+    log::info!("Go Live audio diag: capture loop ended reads={diag_reads} sent={diag_sent} peak={diag_peak:.4}");
     Ok(())
 }
 
