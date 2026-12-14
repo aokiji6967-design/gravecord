@@ -259,7 +259,7 @@ impl RustCord {
                 voice::StreamQuality { max_height: 720, fps: 30 }
             },
             // System audio: Windows loopback; the default sink's monitor on Linux.
-            audio: cfg!(any(windows, linux)),
+            audio: cfg!(any(windows, target_os = "linux")),
             opened: self.ctx.cumulative_pass_nr(),
         });
     }
@@ -1208,7 +1208,7 @@ impl RustCord {
                             }
                         }
                     });
-                    if cfg!(any(windows, linux)) {
+                    if cfg!(any(windows, target_os = "linux")) {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             crate::ui::toggle_switch(ui, &mut pk.audio, &t);
