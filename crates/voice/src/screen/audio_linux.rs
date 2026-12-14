@@ -151,9 +151,9 @@ fn default_sink_monitor() -> Result<String, &'static str> {
     let mut operation = introspect.get_server_info(move |info| {
         let _ = sender.send(info.default_sink_name.as_ref().map(|cow| String::from(&**cow)).unwrap_or_default());
     });
-    let default_sink = receiver
-        .recv_timeout(Duration::from_secs(4))
-        .map_err(|_| NO_SINK)?;
+    // The reply callback only runs while this thread pumps the mainloop, so
+    // waiting on the channel alone would time out even on a healthy server.
+    let default_sink = recv_pumped(&mut mainloop, &receiver)?;
     operation.cancel();
     drop(operation);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -162,11 +162,29 @@ fn default_sink_monitor() -> Result<String, &'static str> {
             let _ = sender.send(info.monitor_source_name.as_ref().map(|cow| String::from(&**cow)).unwrap_or_default());
         }
     });
-    let monitor = receiver.recv_timeout(Duration::from_secs(4)).map_err(|_| NO_SINK)?;
+    let monitor = recv_pumped(&mut mainloop, &receiver)?;
     operation.cancel();
     drop(operation);
     if monitor.is_empty() {
         return Err(NO_SINK);
     }
     Ok(monitor)
+}
+
+/// Receive one introspection reply, pumping the mainloop until it arrives (or
+/// 4 s pass): libpulse callbacks fire only from `iterate`, never on their own.
+fn recv_pumped<T>(mainloop: &mut Mainloop, receiver: &std::sync::mpsc::Receiver<T>) -> Result<T, &'static str> {
+    let started = std::time::Instant::now();
+    loop {
+        match receiver.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(NO_SINK),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if started.elapsed() > Duration::from_secs(4) {
+            return Err(NO_SINK);
+        }
+        mainloop.iterate(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
