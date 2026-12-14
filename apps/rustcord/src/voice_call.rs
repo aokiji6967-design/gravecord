@@ -816,9 +816,44 @@ impl RustCord {
         self.select_channel(Some(channel));
     }
 
+    /// Discord's chat bubble on the voice bar / voice channel row: a voice
+    /// channel's text chat without leaving the page you're on. With the page
+    /// on the call itself it's the call view's own chat pane; elsewhere the
+    /// same chat floats as a side panel (see `ui/mod.rs`).
+    pub fn toggle_voice_chat(&mut self) {
+        let Some(channel) = self.voice.as_ref().map(|v| v.channel) else { return };
+        self.toggle_channel_chat(channel);
+    }
+
+    /// The chat bubble for `channel` (the voice bar's call, or any voice
+    /// channel's row): toggles that channel's floating chat — or the
+    /// call view's pane when the page is already on that call.
+    pub fn toggle_channel_chat(&mut self, channel: Id) {
+        let in_call_page = self.voice.as_ref().is_some_and(|v| v.channel == channel) && self.current_channel == Some(channel) && self.showing_call_view();
+        if in_call_page {
+            self.golive_ui.chat_open = !self.golive_ui.chat_open;
+        } else if self.golive_ui.vc_chat == Some(channel) {
+            self.golive_ui.vc_chat = None;
+        } else {
+            self.golive_ui.vc_chat = Some(channel);
+        }
+    }
+
+    /// Whether `channel`'s text chat shows right now (call-view pane or floating panel).
+    pub fn channel_chat_shown(&self, channel: Id) -> bool {
+        (self.golive_ui.chat_open && self.current_channel == Some(channel) && self.showing_call_view()) || self.golive_ui.vc_chat == Some(channel)
+    }
+
+    /// Whether the call's text chat shows right now (call-view pane or floating panel).
+    pub fn voice_chat_shown(&self) -> bool {
+        self.voice.as_ref().is_some_and(|v| self.channel_chat_shown(v.channel))
+    }
+
     pub fn leave_voice(&mut self) {
         self.ring_when_connected = None;
         self.camera_when_connected = None;
+        self.golive_ui.vc_chat = None;
+        self.golive_ui.chat_open = false;
         self.end_streams();
         let Some(v) = self.voice.take() else { return };
         if crate::diagnostics::dev_var_os("RUSTCORD_DEV_CALL").is_some() {
@@ -1226,6 +1261,23 @@ impl RustCord {
             p.hline(text.x_range(), text.bottom() - 1.0, Stroke::new(1.0_f32, fg));
         }
         let open_view = lresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open the call")).clicked();
+        // Channel chat (Discord's bubble): the call's text chat, right here
+        // on the page you're on; only for server voice channels (a DM call
+        // already lives in its own chat).
+        let chat_btn = if v.guild.is_some() {
+            let chat_shown = self.voice_chat_shown();
+            let chat_r = Rect::from_center_size(pos2(rect.right() - 86.0, rect.center().y), vec2(32.0, 32.0));
+            let chr = ui.interact(chat_r, egui::Id::new("voice_panel_chat"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if chr.hovered() || chat_shown {
+                ui.painter().rect_filled(chat_r, 6.0, t.bg_hover);
+            }
+            let cc = if chr.hovered() || chat_shown { t.header_primary } else { t.interactive_normal };
+            ui.painter().text(chat_r.center(), Align2::CENTER_CENTER, crate::style::icon::MESSAGE, icon_font(16.0), cc);
+            Some(chr.on_hover_text(crate::i18n::tr(if chat_shown { "Hide Chat" } else { "Show Chat" })).clicked())
+        } else { None };
+        if chat_btn == Some(true) {
+            self.toggle_voice_chat();
+        }
         // Voice isolation, then hang up.
         let iso_on = self.voice_ui.prefs.voice_isolation;
         let iso = Rect::from_center_size(pos2(rect.right() - 52.0, rect.center().y), vec2(32.0, 32.0));

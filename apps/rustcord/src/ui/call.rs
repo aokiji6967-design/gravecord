@@ -160,9 +160,15 @@ impl RustCord {
         if can_invite {
             invite |= header_button(ui, "call_header_invite", ADD_PERSON, false, "Invite to Voice");
         }
-        let chat_on = self.golive_ui.chat_open;
+        let chat_on = self.channel_chat_shown(channel);
         if header_button(ui, "call_header_chat", crate::style::icon::MESSAGE, chat_on, if chat_on { "Hide Chat" } else { "Show Chat" }) {
-            self.golive_ui.chat_open = !chat_on;
+            if in_call {
+                self.golive_ui.chat_open = !self.golive_ui.chat_open;
+            } else if self.golive_ui.vc_chat == Some(channel) {
+                self.golive_ui.vc_chat = None;
+            } else {
+                self.golive_ui.vc_chat = Some(channel);
+            }
         }
         if let Some((streamer, viewers)) = &watching {
             self.paint_watching_header(ui, &p, &t, channel, gid, *streamer, viewers, title.right(), right, cy, true);

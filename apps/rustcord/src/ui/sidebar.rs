@@ -364,6 +364,9 @@ struct RowExtras {
     private: bool,
     can_invite: bool,
     can_edit: bool,
+    /// A voice channel: a chat bubble on hover (Discord's), opening that
+    /// channel's text chat.
+    voice_chat: bool,
     /// A voice channel with a user limit: (people in it, the limit).
     users: Option<(usize, u32)>,
     /// Room kept after the name for Rencord marks (BetterNsfwTag's badge,
@@ -391,6 +394,8 @@ struct RowOut {
     resp: Response,
     invite: bool,
     edit: bool,
+    /// The voice channel's chat bubble was clicked.
+    voice_chat: bool,
     /// Where the marks go: after the name, before the mention badge, the
     /// user count or the hover buttons.
     marks: Rect,
@@ -399,18 +404,18 @@ struct RowOut {
 fn channel_row_ex(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool, mentions: u32, icon_text: &str, name: &str, ex: RowExtras) -> RowOut {
     // Private channels get Discord's locked icon (# / speaker with a padlock).
     let icon_text = if ex.private { super::locked_icon(icon_text) } else { icon_text };
-    let buttons = ex.can_edit as u8 + ex.can_invite as u8;
+    let buttons = ex.can_edit as u8 + ex.can_invite as u8 + ex.voice_chat as u8;
     let right = RowRight { buttons, users: ex.users, marks_w: ex.marks_w };
     let (resp, marks) = channel_row(ui, t, selected, unread, muted, mentions, icon_text, name, right);
     let r = resp.rect;
     let inner = Rect::from_min_max(pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right() - 8.0, r.bottom() - 1.0));
-    let (mut invite, mut edit) = (false, false);
+    let (mut invite, mut edit, mut voice_chat) = (false, false, false);
     let hovered = ui.rect_contains_pointer(r);
     if buttons > 0 && (hovered || selected) {
         // Discord: 16 px icons, the gear 8 px in from the right, 4 px apart.
         let mut x = inner.right() - 16.0;
-        for (glyph, tip, which) in [(icon::SETTINGS, "Edit Channel", 1), (icon::INVITE, "Create Invite", 0)] {
-            if (which == 1 && !ex.can_edit) || (which == 0 && !ex.can_invite) {
+        for (glyph, tip, which) in [(icon::SETTINGS, "Edit Channel", 1), (icon::INVITE, "Create Invite", 0), (icon::MESSAGE, "Chat", 2)] {
+            if (which == 1 && !ex.can_edit) || (which == 0 && !ex.can_invite) || (which == 2 && !ex.voice_chat) {
                 continue;
             }
             let b = Rect::from_center_size(pos2(x, inner.center().y), vec2(18.0, 18.0));
@@ -419,15 +424,15 @@ fn channel_row_ex(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: b
             let c = if br.hovered() || selected { t.header_primary } else { t.interactive_normal };
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, icon_font(16.0), c);
             if br.on_hover_text(crate::i18n::tr(tip)).clicked() {
-                if which == 1 {
-                    edit = true;
-                } else {
-                    invite = true;
+                match which {
+                    1 => edit = true,
+                    2 => voice_chat = true,
+                    _ => invite = true,
                 }
             }
         }
     }
-    RowOut { resp, invite, edit, marks }
+    RowOut { resp, invite, edit, voice_chat, marks }
 }
 
 /// A channel link. `right`: what its right end shows; the name is cut with
@@ -1468,6 +1473,7 @@ impl RustCord {
         let mut stream_hover: Option<(Id, Id, egui::Pos2, Rect)> = None;
         let mut watch_stream: Option<(Id, Id)> = None;
         let mut join_voice: Option<Id> = None;
+        let mut open_vc_chat: Option<Id> = None;
         let mut channel_menu: Option<(Id, egui::Pos2)> = None;
         // Names for people in voice RustCord hasn't seen yet (op 8).
         let unknown = self.store.unknown_voice_members(gid);
@@ -1588,6 +1594,7 @@ impl RustCord {
                         private: ch.is_some_and(|c| self.store.is_private(c)),
                         can_invite,
                         can_edit: can_manage,
+                        voice_chat: channel_kind::is_voice(*kind),
                         users,
                         marks_w: if nsfw_tag { NSFW_TAG_W } else { 0.0 } + if typing.is_some() { TYPING_DOTS_W } else { 0.0 },
                     };
@@ -1605,7 +1612,9 @@ impl RustCord {
                     if out.resp.secondary_clicked() {
                         channel_menu = out.resp.interact_pointer_pos().map(|p| (*id, p));
                     }
-                    if out.invite {
+                    if out.voice_chat {
+                        open_vc_chat = Some(*id);
+                    } else if out.invite {
                         invite = Some(*id);
                     } else if out.edit {
                         edit = Some(*id);
@@ -1748,6 +1757,9 @@ impl RustCord {
         }
         if let Some(id) = hovered_channel {
             self.hover_prefetch(id);
+        }
+        if let Some(id) = open_vc_chat {
+            self.toggle_channel_chat(id);
         }
         if let Some(id) = invite {
             self.open_invite(id);

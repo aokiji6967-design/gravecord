@@ -141,6 +141,9 @@ pub struct GoLiveUi {
     pub pending_watch: Option<(Id, Id)>,
     /// The voice channel's text chat is open beside the call.
     pub chat_open: bool,
+    /// Discord’s “chat in the VC without going to the VC”: that channel’s text
+    /// chat floating as a side panel over whatever page is open.
+    pub vc_chat: Option<Id>,
     /// The stream on the stage (clicked last), whose volume and full screen
     /// the call bar has; None: the first one.
     pub focused: Option<Id>,

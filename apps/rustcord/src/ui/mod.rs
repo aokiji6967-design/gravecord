@@ -345,6 +345,15 @@ impl RustCord {
         let start = std::time::Instant::now();
         // Members / Server Boosts / Server Shop replace the chat.
         let guild_page = self.guild_page_active();
+        // On your own call's page the floating VC chat becomes the call
+        // view's pane; anywhere else (or watching a call you're not in) it
+        // stays a floating side panel.
+        if let Some(ch) = self.golive_ui.vc_chat {
+            if self.current_channel == Some(ch) && self.showing_call_view() && self.voice.as_ref().is_some_and(|v| v.channel == ch) {
+                self.golive_ui.vc_chat = None;
+                self.golive_ui.chat_open = true;
+            }
+        }
         // (The member list and the DM profile sit under the chat header, as in
         // Discord: see `chat_side_panel`.)
         if self.search.is_some() {
@@ -353,6 +362,20 @@ impl RustCord {
                 .resizable(false)
                 .frame(Frame::none().fill(t.bg_primary))
                 .show(ctx, |ui| self.search_panel(ui));
+        } else if self.golive_ui.vc_chat.is_some_and(|ch| !(self.showing_call_view() && self.current_channel == Some(ch) && self.voice.as_ref().is_some_and(|v| v.channel == ch))) {
+            // Discord's chat bubble: a voice channel's text chat floating
+            // beside whatever page is open, without going to the call.
+            let ch = self.golive_ui.vc_chat.unwrap();
+            SidePanel::right("vc_chat_floating")
+                .exact_width(380.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::none().fill(t.bg_primary))
+                .show(ctx, |ui| {
+                    if self.voice_chat_panel(ui, ch) {
+                        self.golive_ui.vc_chat = None;
+                    }
+                });
         } else if self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) {
             SidePanel::right("new_thread")
                 .exact_width(420.0)
@@ -459,7 +482,7 @@ impl RustCord {
     /// thread has the window's right side.
     pub(crate) fn chat_side_panel(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
-        if self.search.is_some() || self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) {
+        if self.search.is_some() || self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) || self.golive_ui.vc_chat.is_some() {
             return;
         }
         let in_guild_text = self.current_guild.is_some()
