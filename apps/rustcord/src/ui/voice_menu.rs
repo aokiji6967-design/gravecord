@@ -764,9 +764,11 @@ impl RustCord {
                 Act::ListenToStream => {
                     self.voice_ui.prefs.listen_to_stream = !self.voice_ui.prefs.listen_to_stream;
                     self.voice_ui.changed();
-                    if let Some(g) = &self.go_live && let Some(h) = &g.handle {
-                        let v = if self.voice_ui.prefs.listen_to_stream { self.voice_ui.prefs.own_stream_volume / 100.0 } else { 0.0 };
-                        h.set_volume(v);
+                    if let Some(g) = &self.go_live {
+                        if let Some(h) = &g.handle {
+                            let v = if self.voice_ui.prefs.listen_to_stream { self.voice_ui.prefs.own_stream_volume / 100.0 } else { 0.0 };
+                            h.set_volume(v);
+                        }
                     }
                 }
                 Act::Settings => {
