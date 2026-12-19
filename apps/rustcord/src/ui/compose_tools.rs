@@ -1369,6 +1369,10 @@ impl RustCord {
         let t = self.theme.clone();
         let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
         let defs = option_defs(&d.cmd, &d.path);
+        // A command with subcommands (or groups) and no option of its own is
+        // not ready: Discord offers them in the slash list instead (typing
+        // another word narrows it), so Send here would only be a dead click.
+        let has_subcommands = defs.is_empty() && d.cmd["options"].as_array().is_some_and(|a| a.iter().any(|o| matches!(o["type"].as_u64(), Some(1 | 2))));
         let mut run = false;
         let mut cancel = false;
         let channels: Vec<(String, String)> = guild
@@ -1406,7 +1410,7 @@ impl RustCord {
                     ui.label(RichText::new(&label).font(strong(15.0)).color(t.header_primary));
                     ui.label(RichText::new(format!("— {}", d.app_name)).size(13.0).color(t.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        run = button(ui, "Send", BRAND, Color32::WHITE, vec2(64.0, 30.0), true).clicked();
+                        run = !has_subcommands && button(ui, "Send", BRAND, Color32::WHITE, vec2(64.0, 30.0), true).clicked();
                         let x = ui.add(egui::Label::new(RichText::new(icon::CLOSE).font(icon_font(12.0)).color(t.interactive_normal)).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                         cancel = x.on_hover_text(crate::i18n::tr("Cancel")).clicked();
                     });
@@ -1467,6 +1471,10 @@ impl RustCord {
                             }
                         }
                     });
+                }
+                if has_subcommands {
+                    // What to do instead: the list, one word further.
+                    ui.label(RichText::new(crate::i18n::tr("Type a subcommand: it is offered in the / list above the box.")).size(12.0).color(t.text_muted));
                 }
             });
         if run {
