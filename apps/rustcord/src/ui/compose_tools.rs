@@ -1225,7 +1225,6 @@ impl RustCord {
         let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
         let webview_apps: Vec<(String, Option<String>)> = rail.clone();
         // Compute a hash of the current data to detect changes.
-        use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         webview_rows.hash(&mut hasher);
         webview_apps.hash(&mut hasher);
@@ -1314,7 +1313,6 @@ impl RustCord {
         // --- webview picker ---
         let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
         let webview_apps: Vec<(String, Option<String>)> = rail.clone();
-        use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         webview_rows.hash(&mut hasher);
         webview_apps.hash(&mut hasher);
