@@ -644,7 +644,7 @@ fn play_once_pair(_: &str, _: Option<&str>, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>
 /// with the app's own MP4 decoder (works on any platform with the vendored
 /// ffmpeg): the Windows path, and Linux's fallback when GStreamer is missing
 /// a plugin or can't assemble a pipeline.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn play_once_internal(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     use std::cell::Cell;
     // (wall clock, video time) that frames are paced against.
