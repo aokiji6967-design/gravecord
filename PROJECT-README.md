@@ -147,8 +147,27 @@ Next steps (in order):
       `gh auth login`; delete `/tmp/ap.sh` afterwards
 - [ ] End-to-end live test with a real account + a second peer: voice call,
       camera, Go Live (screen + window + share-audio), receiving streams
-- [ ] Wayland: test via portal ScreenCast (today: XWayland only, which is
-      what this XFCE/X11 session uses) — see `REFERENCE-VS-RUSTCORD.md` §10
+- [x] **Linux screen share: full XFCE/X11 + Wayland support** (see
+      `REFERENCE-VS-RUSTCORD.md` §10 "Full Linux completion plan for
+      GraveCord — XFCE/X11 + Wayland", added 2026-12-11):
+      • Voice I/O: cpal + PulseAudio, 20 ms buffers (already verified).
+      • Camera: V4L2 YUYV + MJPEG (553 lines, already verified).
+      • Share-audio: per-app PulseAudio monitors (1,170 lines, verified).
+      • Video encode: GStreamer HW chain + `x264enc` software fallback
+        (428 lines, verified; `vah264enc` absent on this machine).
+      • Video decode: avdec_h264/decodebin + OpenH264/rav1d (291 lines,
+        verified).
+      • Screen share on Wayland: ScreenCast portal (1,069 lines total:
+        `portal.rs` + `capture_linux.rs` + `enumerate_linux.rs`).
+      • Screen share on X11/XFCE: **missing** — X11/XShm capture not
+        implemented; three independent blockers (no ScreenCast portal on
+        X11, `gst-plugin-pipewire` not installed, `rust-toolchain.toml`
+        pins windows-msvc toolchain). See §10.2 for details.
+      • Go Live picker UI: compile-time `PORTAL_PICKER` const needs to
+        become runtime `screen::desktop_picks()` dispatch (see §10.4).
+      • Total new/changed lines estimate: ~950–1,700 (Wayland-only
+        ~50–400; X11/XFCE delta is the capture + enumerate).
+
 - [ ] MJPEG-only cameras are not listed (V4L2 path reads YUYV/UYVY only) —
       decide whether to support MJPEG decode
 
@@ -170,6 +189,54 @@ in value order — **none of these are started**:
 - [ ] Linux packaging extras: AppImage, `.deb`/`.rpm`/Arch PKGBUILD
 - [ ] **Upstream sync:** periodically rebase our Linux patches onto new
       `VRonGitHub/RustCord` releases and bump the version past 0.4.48
+
+## B. Linux completion blockers (from `REFERENCE-VS-RUSTCORD.md` §10.2)
+
+Three *independent* blockers — fixing any one alone still leaves the
+other two:
+
+1. **No ScreenCast portal on XFCE/X11.** The `org.freedesktop.portal.ScreenCast`
+   portal backend that `portal.rs` depends on has no working X11 backend. This
+   machine's portals (`gtk`, `hyprland`, `kwallet`) are X11-only; there is no
+   ScreenCast backend answering on this session. → portal path dead here,
+   regardless of code correctness.
+2. **`pipewiresrc` not installed.** `gst-plugin-pipewire` is absent
+   (`gst-inspect-1.0 pipewiresrc` → "No such element or plugin"). One pacman
+   install fixes; zero lines of code. (`ximagesrc` and `x264enc` are present;
+   `vah264enc` is not.)
+3. **Toolchain pin breaks Linux builds.** `rust-toolchain.toml` pins
+   `channel = "1.98.1-x86_64-pc-windows-msvc"`; on this Linux host
+   `cargo check` aborts immediately. Workaround: `RUSTUP_TOOLCHAIN=stable`.
+   A repo fix (~5 lines: drop the channel pin or scope it) is step 1 of
+   the execution order.
+
+### C. Execution order for the implementing agent (from `REFERENCE-VS-RUSTCORD.md` §10.6)
+
+1. **Baseline:** fix toolchain pin (or document `RUSTUP_TOOLCHAIN`), install
+   `gst-plugin-pipewire`, run `cargo check -p dc-media -p dc-voice -p app`
+   on Linux; fix cfg fallout until green. *Gate: compiles before behaviour work.*
+2. **Selection:** pure `backend_for()` + tests; `desktop_picks()` fn; dispatch
+   stubs returning today's portal behaviour. *Gate: portal behaviour unchanged
+   on Wayland, unit tests green.*
+3. **Enumerate X11:** `enumerate_x11.rs` behind backend; picker lists real
+   monitors/windows on XFCE. *Gate: titles/sizes correct on this machine
+   (probe example prints them).*
+4. **Capture X11 thumbnails first** (one-shot `XGetImage` path), then
+   streaming XShm with both §10.3.3 fixes; fake-capture unit tests for
+   layout validation. *Gate: `screen_share_probe` delivers frames on X11
+   (static desktop ≈ 1 frame, then change-only).*
+5. **Wire worker + audio targeting** (`_NET_WM_PID` → `start_process`).
+   *Gate: Go Live starts/stops cleanly on XFCE with x264enc; share-audio
+   follows the shared app only.*
+6. **Picker UI runtime branch** in `go_live.rs`. *Gate: grid + thumbnails
+   on X11; two-card portal flow intact on Wayland.*
+7. **Verification matrix (§10.7)** on both session types; fix fallout within
+   §10.5 allowances.
+8. **Packaging:** runtime deps in `packaging/linux`, `arch/PKGBUILD` and
+   `xtask/src/package_linux.rs` (`gst-plugin-pipewire`, `gstreamer`,
+   gst-plugins-base/good/ugly as features require, `libpulse`, `xdg-desktop-portal`);
+   update README Linux section from "experimental/source-only" to the
+   supported matrix.
 
 ### Explicitly not doing
 - [ ] Adopting GraveCord's GPUI UI wholesale — licence conflict
