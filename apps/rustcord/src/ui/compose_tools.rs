@@ -1312,6 +1312,84 @@ impl RustCord {
                 return;
             }
         }
+        // Webview path: render the picker in an in-app webview when possible.
+        let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
+        let webview_apps: Vec<(String, Option<String>)> = rail.clone();
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        webview_rows.hash(&mut hasher);
+        webview_apps.hash(&mut hasher);
+        loading.hash(&mut hasher);
+        error.hash(&mut hasher);
+        app_filter.hash(&mut hasher);
+        let data_hash = hasher.finish();
+        let need_create = self.slash_view.is_none() || self.slash_view_for.as_ref().map_or(true, |(c, d)| *c != ch || *d != draft) || data_hash != self.slash_view_hash;
+        if need_create {
+            self.slash_view = None;
+            self.slash_view_for = None;
+            let html = crate::slash_view::picker_html(&webview_rows, &webview_apps, app_filter.as_deref(), loading, error.as_deref());
+            match crate::slash_view::SlashView::open(frame, ctx, rect, ctx.pixels_per_point(), html) {
+                Ok(v) => { self.slash_view = Some(v); self.slash_view_for = Some((ch, draft.clone())); self.slash_view_hash = data_hash; }
+                Err(e) => { log::warn!("slash webview: {e}"); }
+            }
+        } else if let Some(v) = &self.slash_view {
+            v.set_bounds(rect, ctx.pixels_per_point());
+            v.set_visible(true);
+        }
+        let mut picked_idx: Option<usize> = None;
+        let mut new_filter: Option<Option<String>> = None;
+        let mut dismissed = false;
+        if let Some(v) = &self.slash_view {
+            while let Some(msg) = v.poll() {
+                if msg == "dismiss" { dismissed = true; }
+                else if let Some(idx) = msg.strip_prefix("pick:") {
+                    if let Ok(i) = idx.parse::<usize>() { picked_idx = Some(i); }
+                } else if let Some(app) = msg.strip_prefix("filter:") {
+                    new_filter = Some(if app_filter.as_deref() == Some(app) { None } else { Some(app.to_string()) });
+                }
+            }
+        }
+        if let Some(f) = new_filter { app_filter = f; }
+        if dismissed {
+            self.compose.apps_dismissed = Some((ch, draft.clone()));
+            self.slash_view = None;
+            self.slash_view_for = None;
+            self.slash_view_hash = 0;
+        }
+        if let Some(i) = picked_idx {
+            if let Some(e) = shown.get(i) {
+                chosen = Some((e.cmd.clone(), e.app.clone(), e.path.clone()));
+            }
+        }
+        if chosen.is_some() || dismissed {
+            self.slash_view = None;
+            self.slash_view_for = None;
+            self.slash_view_hash = 0;
+        }
+        ctx.data_mut(|d| d.insert_temp(filter_id, app_filter.clone()));
+        if self.slash_view.is_some() {
+            self.compose.apps_scroll = false;
+            if let Some((cmd, _, _)) = chosen.as_ref().filter(|(cmd, _, _)| cmd["connection"].is_string()) {
+                if let Some(text) = cmd["insert"].as_str() {
+                    let id = egui::Id::new(("composer", ch.0));
+                    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+                    st.store(ctx, id);
+                    self.drafts.insert(ch, text.to_string());
+                    self.compose.apps_sel = 0;
+                    self.compose.focus_composer = true;
+                }
+            } else if let Some((cmd, app_name, path)) = chosen {
+                self.drafts.insert(ch, String::new());
+                self.compose.apps_sel = 0;
+                self.compose.command = Some(CommandDraft { channel: ch, cmd, app_name, path, values: Vec::new(), suggest: None });
+            } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.compose.apps_dismissed = Some((ch, draft.clone()));
+                self.slash_view = None;
+                self.slash_view_for = None;
+            }
+            return;
+        }
         let area = egui::Area::new(egui::Id::new("app_launcher")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             ui.expand_to_include_rect(rect);
             ui.painter().add(egui::Shape::rect_filled(rect, 8.0, t.bg_secondary));
