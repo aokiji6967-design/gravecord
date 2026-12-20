@@ -12,7 +12,7 @@ use crate::style::{icon, icon_font, overlay, Theme};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
 use discord::model::{Id, Message, Poll};
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
+    self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Label, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
     TextEdit, Ui,
 };
 use reqwest::Method;
