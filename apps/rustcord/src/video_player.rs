@@ -644,7 +644,7 @@ fn play_once_pair(_: &str, _: Option<&str>, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>
 /// with the app's own MP4 decoder (works on any platform with the vendored
 /// ffmpeg): the Windows path, and Linux's fallback when GStreamer is missing
 /// a plugin or can't assemble a pipeline.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, test))]
 fn play_once_internal(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     use std::cell::Cell;
     // (wall clock, video time) that frames are paced against.
@@ -729,16 +729,13 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     play_once_internal(source, shared, ctl, ctx)
 }
 
+/// The built-in MP4 decoder is Windows-only today (Media Foundation); on
+/// Linux GStreamer is the decoder (see `gstreamer_backend`).
+
 /// Decode from the start (or the pending seek) to the end, at real speed.
 #[cfg(target_os = "linux")]
 fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
-    match gstreamer_backend::play_once(source, shared, ctl, ctx) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            log::warn!("video: GStreamer failed ({e}), falling back to the built-in decoder");
-            play_once_internal(source, shared, ctl, ctx)
-        }
-    }
+    gstreamer_backend::play_once(source, shared, ctl, ctx)
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
