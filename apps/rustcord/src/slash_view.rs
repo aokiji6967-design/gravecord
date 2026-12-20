@@ -81,9 +81,10 @@ pub fn picker_html(rows: &[(String, String, String, String)], apps: &[(String, O
             last_app = app.clone();
             list.push_str(&format!("<div class='group'>{}</div>", esc(app)));
         }
-        let ic = match icon {
-            Some(u) if !u.is_empty() => format!("<img src='{}' />", esc(u)),
-            _ => "<span class='letter'>/<span>".to_string(),
+        let ic = if icon.is_empty() {
+            "<span class='letter'>/<span>".to_string()
+        } else {
+            format!("<img src='{}' />", esc(icon))
         };
         list.push_str(&format!(
             "<div class='row' data-i='{i}'><span class='ic'>{ic}</span><span class='txt'><span class='name'>{label}</span><span class='desc'>{desc}</span></span></div>",
