@@ -1239,7 +1239,7 @@ fn scanned_fallbacks() -> &'static [(String, std::path::PathBuf)] {
         // Every NotoSans<Script> face is one file (100-400 KB, and mapped,
         // not copied), so the limit only bounds the "everything else" tier:
         // high enough to keep every script Noto ships.
-        const LIMIT: usize = 160;
+        const LIMIT: usize = 320;
         // The families `SYSTEM_FALLBACKS` already loads (by any of their
         // paths): scanning would only find the same files again.
         let known_bases: Vec<String> = SYSTEM_FALLBACKS
