@@ -1312,7 +1312,7 @@ impl RustCord {
                 return;
             }
         }
-        // Webview path: render the picker in an in-app webview when possible.
+        // --- webview picker ---
         let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
         let webview_apps: Vec<(String, Option<String>)> = rail.clone();
         use std::hash::{Hash, Hasher};
@@ -1329,8 +1329,14 @@ impl RustCord {
             self.slash_view_for = None;
             let html = crate::slash_view::picker_html(&webview_rows, &webview_apps, app_filter.as_deref(), loading, error.as_deref());
             match crate::slash_view::SlashView::open(frame, ctx, rect, ctx.pixels_per_point(), html) {
-                Ok(v) => { self.slash_view = Some(v); self.slash_view_for = Some((ch, draft.clone())); self.slash_view_hash = data_hash; }
-                Err(e) => { log::warn!("slash webview: {e}"); }
+                Ok(v) => {
+                    self.slash_view = Some(v);
+                    self.slash_view_for = Some((ch, draft.clone()));
+                    self.slash_view_hash = data_hash;
+                }
+                Err(e) => {
+                    log::warn!("slash webview: {e}");
+                }
             }
         } else if let Some(v) = &self.slash_view {
             v.set_bounds(rect, ctx.pixels_per_point());
@@ -1341,15 +1347,20 @@ impl RustCord {
         let mut dismissed = false;
         if let Some(v) = &self.slash_view {
             while let Some(msg) = v.poll() {
-                if msg == "dismiss" { dismissed = true; }
-                else if let Some(idx) = msg.strip_prefix("pick:") {
-                    if let Ok(i) = idx.parse::<usize>() { picked_idx = Some(i); }
+                if msg == "dismiss" {
+                    dismissed = true;
+                } else if let Some(idx) = msg.strip_prefix("pick:") {
+                    if let Ok(i) = idx.parse::<usize>() {
+                        picked_idx = Some(i);
+                    }
                 } else if let Some(app) = msg.strip_prefix("filter:") {
                     new_filter = Some(if app_filter.as_deref() == Some(app) { None } else { Some(app.to_string()) });
                 }
             }
         }
-        if let Some(f) = new_filter { app_filter = f; }
+        if let Some(f) = new_filter {
+            app_filter = f;
+        }
         if dismissed {
             self.compose.apps_dismissed = Some((ch, draft.clone()));
             self.slash_view = None;
