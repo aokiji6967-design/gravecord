@@ -289,6 +289,10 @@ pub struct RustCord {
     pub switcher: Option<String>,
     /// The embedded Discord login page, while open.
     pub login_view: Option<crate::login_view::LoginView>,
+    /// In-app webview for bot modal forms (replaces egui modal).
+    pub bot_modal_view: Option<crate::modal_view::ModalView>,
+    /// Screen rect for the bot modal webview.
+    pub bot_modal_rect: Option<egui::Rect>,
     /// A captcha Discord demanded for a message, waiting for the person to solve it.
     pub captcha: Option<CaptchaPrompt>,
     /// When the login page opened (dev aid `RUSTCORD_DEV_VIEW=login-done`).
@@ -725,6 +729,8 @@ impl RustCord {
             manage_accounts: None,
             switcher: None,
             login_view: None,
+            bot_modal_view: None,
+            bot_modal_rect: None,
             captcha: None,
             login_opened_at: None,
             retired_login_view: None,
@@ -4508,6 +4514,7 @@ impl eframe::App for RustCord {
             None => {}
         }
         self.manage_login_view(frame);
+        self.manage_bot_modal_view(ctx, frame);
         self.manage_captcha(ctx, frame);
         self.manage_players(ctx, frame);
         self.settings_window(ctx);

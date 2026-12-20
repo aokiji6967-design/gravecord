@@ -166,6 +166,161 @@ pub struct BotModal {
     focus: bool,
 }
 
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn modal_to_html(modal: &BotModal) -> String {
+    let mut fields_html = String::new();
+    for (i, f) in modal.fields.iter().enumerate() {
+        match f {
+            Field::Text { custom_id, label, description, paragraph, placeholder, min, max, required, value, .. } => {
+                let req = if *required { " <span class='req'>*</span>" } else { "" };
+                let desc = description.as_ref().map(|d| format!("<div class='desc'>{}</div>", html_escape(d))).unwrap_or_default();
+                let ph = html_escape(placeholder);
+                let val = html_escape(value);
+                let input = if *paragraph {
+                    format!("<textarea name='{id}' id='f{i}' placeholder='{ph}' minlength='{min}' maxlength='{max}' {req_attr}>{val}</textarea>",
+                        id=html_escape(custom_id), i=i, ph=ph, min=min, max=max, req_attr=if *required {"required"} else {""}, val=val)
+                } else {
+                    format!("<input type='text' name='{id}' id='f{i}' placeholder='{ph}' value='{val}' minlength='{min}' maxlength='{max}' {req_attr} />",
+                        id=html_escape(custom_id), i=i, ph=ph, val=val, min=min, max=max, req_attr=if *required {"required"} else {""})
+                };
+                fields_html.push_str(&format!("<div class='field'><label for='f{i}'>{}{req}</label>{desc}{input}</div>", html_escape(label), req=req, desc=desc, input=input, i=i));
+            }
+            Field::Select { custom_id, label, description, placeholder, options, min, max, required, picked, .. } => {
+                let req = if *required { " <span class='req'>*</span>" } else { "" };
+                let desc = description.as_ref().map(|d| format!("<div class='desc'>{}</div>", html_escape(d))).unwrap_or_default();
+                let multi = *max > 1;
+                let mut opts = String::new();
+                if !multi {
+                    opts.push_str(&format!("<option value='' disabled {}>{}</option>", if picked.is_empty() {"selected"} else {""}, html_escape(placeholder)));
+                }
+                for o in options {
+                    let sel = if picked.contains(&o.value) { " selected" } else { "" };
+                    opts.push_str(&format!("<option value='{}'{sel}>{}</option>", html_escape(&o.value), html_escape(&o.label)));
+                }
+                let mult_attr = if multi { format!(" multiple size='{}'", options.len().clamp(2,6)) } else { String::new() };
+                let req_attr = if *required { " required" } else { "" };
+                fields_html.push_str(&format!(
+                    "<div class='field'><label for='f{i}'>{}{req}</label>{desc}<select name='{name}' id='f{i}' data-min='{min}' data-max='{max}'{mult_attr}{req_attr}>{opts}</select></div>",
+                    html_escape(label), req=req, desc=desc, name=html_escape(custom_id), i=i, min=min, max=max, mult_attr=mult_attr, req_attr=req_attr, opts=opts));
+            }
+            Field::Display(text) => {
+                fields_html.push_str(&format!("<div class='display'>{}</div>", html_escape(text)));
+            }
+            Field::Files(ff) => {
+                let req = if ff.required { " <span class='req'>*</span>" } else { "" };
+                let desc = ff.description.as_ref().map(|d| format!("<div class='desc'>{}</div>", html_escape(d))).unwrap_or_default();
+                let hint = html_escape(&ff.subtitle());
+                fields_html.push_str(&format!(
+                    "<div class='field'><label>{}{}</label>{}<div class='file-note'>{}</div><div class='file-note small'>File uploads in webview modal are not supported yet; close and use the native fallback if needed.</div></div>",
+                    html_escape(&ff.label), req, desc, hint));
+            }
+        }
+    }
+    let title = html_escape(&modal.title);
+    let app = html_escape(&modal.app_name);
+    let icon = modal.app_icon.as_ref().map(|u| format!("<img class='appicon' src='{}' />", html_escape(u))).unwrap_or_default();
+    format!(r##"<!doctype html>
+<html><head><meta charset="utf-8"><meta name="color-scheme" content="dark">
+<style>
+  :root {{ --bg:#313338; --bg2:#2b2d31; --bg3:#1e1f22; --text:#dbdee1; --muted:#b5bac1; --header:#f2f3f5; --input:#1e1f22; --border:#3f4147; --brand:#5865f2; --brand-hover:#4752c4; --danger:#f23f43; }}
+  * {{ box-sizing:border-box; }}
+  html,body {{ margin:0; padding:0; background:transparent; color:var(--text); font: 14px/1.4 gg sans, Noto Sans, Helvetica Neue, Arial, sans-serif; }}
+  body {{ display:flex; align-items:center; justify-content:center; min-height:100vh; padding:24px; }}
+  .overlay {{ position:fixed; inset:0; background:rgba(0,0,0,.7); }}
+  .modal {{ position:relative; width:min(440px, calc(100vw - 32px)); background:var(--bg); border-radius:8px; box-shadow:0 0 0 1px rgba(0,0,0,.2), 0 2px 10px rgba(0,0,0,.3); overflow:hidden; }}
+  .header {{ padding:16px 16px 0 16px; }}
+  .title-row {{ display:flex; align-items:center; gap:10px; }}
+  .appicon {{ width:24px; height:24px; border-radius:6px; flex:0 0 auto; }}
+  h1 {{ margin:0; font-size:20px; line-height:24px; color:var(--header); font-weight:700; }}
+  .appname {{ margin-top:4px; color:var(--muted); font-size:12px; }}
+  .body {{ padding:16px; max-height:min(60vh, 520px); overflow:auto; }}
+  .field {{ margin-bottom:16px; }}
+  label {{ display:block; margin-bottom:8px; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.02em; color:var(--header); }}
+  .req {{ color:var(--danger); }}
+  .desc {{ margin:-4px 0 8px 0; color:var(--muted); font-size:12px; line-height:1.33; }}
+  input[type=text], textarea, select {{ width:100%; background:var(--input); color:var(--text); border:1px solid transparent; border-radius:4px; padding:10px; font:inherit; outline:none; }}
+  input[type=text]:focus, textarea:focus, select:focus {{ border-color:#00a8fc; }}
+  textarea {{ min-height:100px; resize:vertical; }}
+  select[multiple] {{ padding:6px; }}
+  .display {{ margin-bottom:12px; color:var(--text); white-space:pre-wrap; }}
+  .file-note {{ color:var(--muted); font-size:12px; padding:10px; background:var(--bg2); border-radius:4px; }}
+  .file-note.small {{ margin-top:8px; opacity:.8; }}
+  .footer {{ display:flex; justify-content:flex-end; gap:8px; padding:16px; background:var(--bg2); }}
+  button {{ appearance:none; border:0; border-radius:3px; padding:10px 16px; font:500 14px/16px gg sans, Noto Sans, Arial, sans-serif; cursor:pointer; }}
+  .cancel {{ background:transparent; color:var(--text); }}
+  .cancel:hover {{ text-decoration:underline; }}
+  .submit {{ background:var(--brand); color:#fff; min-width:96px; }}
+  .submit:hover {{ background:var(--brand-hover); }}
+  .submit:disabled {{ opacity:.5; cursor:not-allowed; }}
+</style></head>
+<body>
+  <div class="overlay" onclick="cancel()"></div>
+  <form class="modal" id="form" onsubmit="return doSubmit(event)">
+    <div class="header">
+      <div class="title-row">{icon}<h1>{title}</h1></div>
+      <div class="appname">{app}</div>
+    </div>
+    <div class="body">{fields}</div>
+    <div class="footer">
+      <button type="button" class="cancel" onclick="cancel()">Cancel</button>
+      <button type="submit" class="submit" id="submitBtn">Submit</button>
+    </div>
+  </form>
+<script>
+function cancel(){{ window.ipc.postMessage('cancel'); }}
+function doSubmit(e){{
+  e.preventDefault();
+  const data = {{}};
+  const form = document.getElementById('form');
+  for (const el of form.elements) {{
+    if (!el.name) continue;
+    if (el.tagName === 'SELECT' && el.multiple) {{
+      data[el.name] = Array.from(el.selectedOptions).map(o=>o.value);
+    }} else if (el.tagName === 'SELECT') {{
+      data[el.name] = el.value;
+    }} else {{
+      data[el.name] = el.value;
+    }}
+  }}
+  document.getElementById('submitBtn').disabled = true;
+  window.ipc.postMessage('submit:' + JSON.stringify(data));
+  return false;
+}}
+document.addEventListener('keydown', (e)=>{{ if(e.key==='Escape') cancel(); }});
+</script>
+</body></html>"##, icon=icon, title=title, app=app, fields=fields_html)
+}
+
+fn apply_modal_submit(modal: &mut BotModal, values: &serde_json::Value) {
+    let Some(map) = values.as_object() else { return };
+    for field in &mut modal.fields {
+        match field {
+            Field::Text { custom_id, value, .. } => {
+                if let Some(v) = map.get(custom_id).and_then(|v| v.as_str()) {
+                    *value = v.to_string();
+                }
+            }
+            Field::Select { custom_id, picked, max, .. } => {
+                if let Some(v) = map.get(custom_id) {
+                    if let Some(arr) = v.as_array() {
+                        *picked = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).take(*max).collect();
+                    } else if let Some(s) = v.as_str() {
+                        if s.is_empty() { picked.clear(); } else { *picked = vec![s.to_string()]; }
+                    }
+                }
+            }
+            Field::Files(_) | Field::Display(_) => {}
+        }
+    }
+}
+
+fn modal_has_file_fields(modal: &BotModal) -> bool {
+    modal.fields.iter().any(|f| matches!(f, Field::Files(_)))
+}
+
 fn new_nonce() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     Id::from_timestamp_ms(now).0.to_string()
@@ -312,27 +467,28 @@ impl RustCord {
         let Some(d) = self.compose.command.as_mut() else { return };
         let Some(field) = self.compose.command_focus.clone() else { return };
         let value = d.values.iter().find(|(n, _)| *n == field).map(|(_, v)| v.clone()).unwrap_or_default();
-        let fresh = d
-            .suggest
-            .as_ref()
-            .is_some_and(|s| s.option == field && s.asked == value && s.rows.is_empty() && s.nonce.is_some());
         match d.suggest.as_mut() {
             Some(s) if s.option == field => {
-                if s.asked == value {
+                // Already asked for this exact value (request in flight or done).
+                if s.asked == value && s.nonce.is_some() {
                     return;
                 }
-                if s.at.elapsed() < std::time::Duration::from_millis(300) {
-                    self.ctx.request_repaint_after(std::time::Duration::from_millis(300) - s.at.elapsed());
-                    return;
+                // Initial empty focus: ask immediately (no debounce needed).
+                let initial = s.asked.is_empty() && value.is_empty() && s.nonce.is_none() && s.rows.is_empty();
+                if !initial {
+                    if s.asked == value {
+                        return;
+                    }
+                    if s.at.elapsed() < std::time::Duration::from_millis(300) {
+                        self.ctx.request_repaint_after(std::time::Duration::from_millis(300) - s.at.elapsed());
+                        return;
+                    }
                 }
             }
             _ => {
                 d.suggest = Some(crate::features::Suggest { option: field.clone(), asked: String::new(), at: std::time::Instant::now(), nonce: None, rows: Vec::new(), sel: 0, nav: 0, pick: false });
-                return;
+                // fall through to ask on next tick once elapsed is 0; but we want fast first ask
             }
-        }
-        if fresh {
-            return;
         }
         let (Some(session_id), Some(app)) = (self.store.session_id.clone(), d.cmd["application_id"].as_str().and_then(|a| a.parse::<u64>().ok()).map(Id)) else { return };
         let guild = self.store.channels.get(&d.channel).and_then(|c| c.guild_id);
@@ -437,6 +593,8 @@ impl RustCord {
     }
 
     /// The open form, and each frame the check for a click nobody answered.
+    /// The modal is rendered by an in-app webview (see `manage_bot_modal_view`);
+    /// the egui version is kept only as a fallback when the webview can't open.
     pub fn bot_modal_ui(&mut self, ctx: &egui::Context) {
         if self.interaction.as_ref().is_some_and(|p| p.at.elapsed() > GIVE_UP) {
             let nonce = self.interaction.as_ref().map(|p| p.nonce.clone()).unwrap_or_default();
@@ -444,6 +602,13 @@ impl RustCord {
         }
         let Some(mut modal) = self.bot_modal.take() else { return };
         self.send_with_stored_files(&mut modal);
+
+        // Webview owns the UI; just keep the modal state alive.
+        if self.bot_modal_view.is_some() {
+            self.bot_modal = Some(modal);
+            return;
+        }
+
         let t = self.theme.clone();
         let busy = modal.submitting.is_some();
         // Files dropped on the window go to the form's first file field
@@ -536,6 +701,76 @@ impl RustCord {
         // A form being sent stays up until the app has answered.
         if !close || busy {
             self.bot_modal = Some(modal);
+        }
+    }
+
+    /// Create/manage the in-app webview that renders the bot modal. Falls back
+    /// to the egui modal if the webview can't be created (or modal has file
+    /// fields, which the webview doesn't bridge yet).
+    pub fn manage_bot_modal_view(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(modal) = self.bot_modal.as_ref() else {
+            self.bot_modal_view = None;
+            self.bot_modal_rect = None;
+            return;
+        };
+        // File-upload modals need native file picking; keep egui fallback.
+        if modal_has_file_fields(modal) || modal.submitting.is_some() || modal.awaiting_files.is_some() {
+            self.bot_modal_view = None;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let w = 480.0_f32.min(screen.width() - 32.0).max(320.0);
+        let h = 560.0_f32.min(screen.height() - 48.0).max(280.0);
+        let rect = egui::Rect::from_center_size(screen.center(), egui::vec2(w, h));
+        self.bot_modal_rect = Some(rect);
+        let ppp = ctx.pixels_per_point();
+
+        if self.bot_modal_view.is_none() {
+            let html = modal_to_html(modal);
+            match crate::modal_view::ModalView::open(frame, ctx, rect, ppp, html) {
+                Ok(v) => {
+                    self.bot_modal_view = Some(v);
+                }
+                Err(e) => {
+                    log::warn!("bot modal webview: {e}");
+                    // leave bot_modal_view None so egui fallback renders
+                    return;
+                }
+            }
+        }
+
+        if let Some(v) = &self.bot_modal_view {
+            v.set_bounds(rect, ppp);
+            v.set_visible(true);
+            while let Some(msg) = v.poll() {
+                if msg == "cancel" {
+                    self.bot_modal = None;
+                    self.bot_modal_view = None;
+                    return;
+                } else if let Some(payload) = msg.strip_prefix("submit:") {
+                    if let Ok(values) = serde_json::from_str::<serde_json::Value>(payload) {
+                        if let Some(mut modal) = self.bot_modal.take() {
+                            apply_modal_submit(&mut modal, &values);
+                            self.submit_bot_modal(&mut modal);
+                            // Keep modal around while submitting (submit_bot_modal sets submitting).
+                            if modal.submitting.is_some() || modal.awaiting_files.is_some() {
+                                self.bot_modal = Some(modal);
+                                // switch to egui fallback for the submitting state / file phase
+                                self.bot_modal_view = None;
+                            } else if modal.error.is_some() {
+                                // Reopen webview next frame with error shown? For now show egui fallback.
+                                self.bot_modal = Some(modal);
+                                self.bot_modal_view = None;
+                            } else {
+                                self.bot_modal = None;
+                                self.bot_modal_view = None;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
         }
     }
 

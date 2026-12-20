@@ -640,9 +640,12 @@ fn play_once_pair(_: &str, _: Option<&str>, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>
     Err(crate::i18n::tr("Videos play on Windows only for now.").into())
 }
 
-/// Decode from the start (or the pending seek) to the end, at real speed.
-#[cfg(windows)]
-fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+/// Decode from the start (or the pending seek) to the end, at real speed,
+/// with the app's own MP4 decoder (works on any platform with the vendored
+/// ffmpeg): the Windows path, and Linux's fallback when GStreamer is missing
+/// a plugin or can't assemble a pipeline.
+#[cfg(any(windows, target_os = "linux"))]
+fn play_once_internal(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     use std::cell::Cell;
     // (wall clock, video time) that frames are paced against.
     let clock: Cell<Option<(Instant, f64)>> = Cell::new(None);
@@ -721,9 +724,21 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
 }
 
 /// Decode from the start (or the pending seek) to the end, at real speed.
+#[cfg(windows)]
+fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+    play_once_internal(source, shared, ctl, ctx)
+}
+
+/// Decode from the start (or the pending seek) to the end, at real speed.
 #[cfg(target_os = "linux")]
 fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
-    gstreamer_backend::play_once(source, shared, ctl, ctx)
+    match gstreamer_backend::play_once(source, shared, ctl, ctx) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            log::warn!("video: GStreamer failed ({e}), falling back to the built-in decoder");
+            play_once_internal(source, shared, ctl, ctx)
+        }
+    }
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
@@ -795,21 +810,16 @@ mod gstreamer_backend {
             .map_err(|_| format!("no {factory} (is gst-plugins-base installed?)"))
     }
 
-    /// The system's own sound output, if there is one. `pulsesink` speaks
-    /// to PulseAudio (and to PipeWire through its `pipewire-pulse`),
-    /// `pipewiresink` to PipeWire directly, `alsasink` to plain ALSA;
-    /// `autoaudiosink` asks the desktop. Each is tried on its own first,
-    /// because a sink whose device can't be opened (no sound server, no
-    /// card) would fail the whole pipeline: then the video plays without
-    /// sound, as it does on Windows without an output.
+    /// The system's own sound output, if there is one. Prefer Pulse/ PipeWire
+    /// (covers most desktops) then fall back to ALSA/auto. We only check that
+    /// the factory exists here; actually opening the device happens when the
+    /// pipeline starts, and failures there are handled by falling back to a
+    /// video-only pipeline.
     fn audio_sink() -> Option<gst::Element> {
         for factory in ["pulsesink", "pipewiresink", "alsasink", "autoaudiosink"] {
-            let Ok(sink) = gst::ElementFactory::make(factory).build() else { continue };
-            if sink.set_state(gst::State::Playing).is_ok() {
-                let _ = sink.set_state(gst::State::Null);
+            if let Ok(sink) = gst::ElementFactory::make(factory).build() {
                 return Some(sink);
             }
-            let _ = sink.set_state(gst::State::Null);
         }
         None
     }
@@ -963,9 +973,6 @@ mod gstreamer_backend {
         // and is paced by the same clock as the picture, so the two stay
         // together without the app timing anything.
         let asink = audio_sink();
-        if let Some(sink) = &asink {
-            set_level(sink, ctl.level());
-        }
 
         // The picture: exactly the fields the Windows `on_frame` fills.
         // No waiting is done here: `sync=true` delivers every frame at
@@ -1037,10 +1044,20 @@ mod gstreamer_backend {
                 .add(el)
                 .map_err(|_| format!("couldn't assemble the pipeline: add failed: {name}"))?;
         }
-        if let Some(sink) = &asink {
-            pipeline
-                .add(sink)
-                .map_err(|_| "couldn't assemble the pipeline: add failed: sound output".to_string())?;
+        // Audio is optional: if the system output can't be added/linked, play
+        // video without sound instead of failing the whole thing.
+        let mut active_audio: Option<gst::Element> = None;
+        if let Some(sink) = asink {
+            let linked = pipeline.add(&sink).is_ok() && aconv.link(&sink).is_ok();
+            if linked {
+                active_audio = Some(sink);
+            } else {
+                log::warn!("video: audio output unavailable, playing without sound");
+                // Clean up a half-added/linked sink so it doesn't poison the pipeline.
+                let _ = aconv.unlink(&sink);
+                let _ = pipeline.remove(&sink);
+                let _ = sink.set_state(gst::State::Null);
+            }
         }
         vconv.link(&vscale)
             .map_err(|_| "couldn't assemble the pipeline: link failed: videoconvert -> videoscale".to_string())?;
@@ -1048,35 +1065,48 @@ mod gstreamer_backend {
             .map_err(|_| "couldn't assemble the pipeline: link failed: videoscale -> picture filter".to_string())?;
         vfilter.link(&vsink)
             .map_err(|_| "couldn't assemble the pipeline: link failed: picture filter -> picture sink".to_string())?;
-        if let Some(sink) = &asink {
-            aconv.link(sink)
-                .map_err(|_| "couldn't assemble the pipeline: link failed: audioconvert -> sound output".to_string())?;
-        }
 
         // The tracks appear as the file is probed: the picture to the BGRA
         // branch, the sound to the audio output (or nowhere, when there is
         // no device to play it), anything else (subtitles) left unlinked.
         // Linking a pad syncs its state with the decoder's.
+        let has_audio = Arc::new(AtomicBool::new(active_audio.is_some()));
         decoder.connect_pad_added({
-            let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), asink.is_some());
+            let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), has_audio.clone());
             move |_, pad| {
-                link_pad(pad, &vconv, &aconv, has_audio);
+                link_pad(pad, &vconv, &aconv, has_audio.load(Ordering::Relaxed));
             }
         });
         // A demuxed pair's sound decoder: its audio pads join the same
         // branch (its picture, if the address carried one, is ignored).
         if let Some(d) = &audio_decoder {
             d.connect_pad_added({
-                let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), asink.is_some());
+                let (vconv, aconv, has_audio) = (vconv.clone(), aconv.clone(), has_audio.clone());
                 move |_, pad| {
-                    link_pad(pad, &vconv, &aconv, has_audio);
+                    link_pad(pad, &vconv, &aconv, has_audio.load(Ordering::Relaxed));
                 }
             });
         }
 
         let bus = pipeline.bus().ok_or("no bus on the video pipeline")?;
+        if let Some(sink) = &active_audio {
+            set_level(sink, ctl.level());
+        }
         if pipeline.set_state(gst::State::Playing).is_err() {
-            return Err("couldn't start the stream".into());
+            // If audio was the problem, retry once without it.
+            if let Some(sink) = active_audio.take() {
+                log::warn!("video: pipeline failed to start with audio, retrying video-only");
+                has_audio.store(false, Ordering::Relaxed);
+                let _ = pipeline.set_state(gst::State::Null);
+                let _ = aconv.unlink(&sink);
+                let _ = pipeline.remove(&sink);
+                let _ = sink.set_state(gst::State::Null);
+                if pipeline.set_state(gst::State::Playing).is_err() {
+                    return Err("couldn't start the stream".into());
+                }
+            } else {
+                return Err("couldn't start the stream".into());
+            }
         }
         let _guard = PipelineGuard { pipeline: &pipeline, leaving: &leaving };
 
@@ -1092,7 +1122,7 @@ mod gstreamer_backend {
             let want_level = ctl.level();
             if want_level != level_now {
                 level_now = want_level;
-                if let Some(sink) = &asink {
+                if let Some(sink) = &active_audio {
                     set_level(sink, level_now);
                 }
             }

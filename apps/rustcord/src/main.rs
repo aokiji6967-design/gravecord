@@ -22,6 +22,7 @@ mod emoji_data;
 mod features;
 mod login_view;
 mod captcha_view;
+mod modal_view;
 #[cfg(feature = "memprof")]
 mod memprof;
 mod embed_view;

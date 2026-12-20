@@ -1254,13 +1254,13 @@ impl RustCord {
                 ui.add_space(gap);
             }
             // Container: a card with an optional accent bar, like an embed.
-            // Discord sizes it to its content (400 px floor) and lets it
-            // overflow a narrow pane; squeezing it to the pane instead
-            // collapsed the section text/album art and wrapped button rows
-            // (issues/satty-20261213-17:06:41.png).
+            // Discord sizes it to its content (roughly 400 px floor) but in a
+            // narrow pane (e.g. VC chat panel) a hard floor overflows and gets
+            // cut off, so only apply the floor when the pane actually has room.
             17 => {
                 ui.add_space(4.0);
-                let w = ui.available_width().min(600.0).max(436.0);
+                let avail = ui.available_width();
+                let w = if avail >= 436.0 { avail.min(600.0) } else { avail.max(200.0) };
                 let frame = Frame::none()
                     .fill(t.surface_high)
                     .stroke(Stroke::new(1.0_f32, t.border_subtle))

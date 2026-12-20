@@ -1142,21 +1142,21 @@ impl Http {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// GIF search / trending. Windows asks for MP4 clips (a fraction of the GIF
-    /// file's size, decoded on the GPU); elsewhere the format stays GIF, which
-    /// the image decoder everywhere handles.
+    /// GIF search / trending. MP4 clips are much smaller/faster than GIFs;
+    /// the in-app player decodes them (GStreamer on Linux, Media Foundation on
+    /// Windows). Falls back gracefully in the UI if playback isn't available.
     pub async fn gifs(&self, query: Option<&str>) -> Result<Vec<Gif>> {
-        let format = if cfg!(windows) { "mp4" } else { "gif" };
-        let path = match query {
-            Some(q) => format!("/gifs/search?q={}&media_format={format}&provider=tenor&locale=en-US", url_encode(q)),
-            None => format!("/gifs/trending-gifs?media_format={format}&provider=tenor&locale=en-US"),
+        let format = "mp4";
+        let path = match query.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => format!("/gifs/search?q={}&media_format={format}&provider=tenor&locale=en-US&limit=32", url_encode(q)),
+            None => format!("/gifs/trending-gifs?media_format={format}&provider=tenor&locale=en-US&limit=32"),
         };
         let v = self.request(Method::GET, &path, None).await?;
         Ok(v.as_array()
             .into_iter()
             .flatten()
             .filter_map(|g| serde_json::from_value::<Gif>(g.clone()).ok())
-            .filter(|g| !g.url.is_empty() && !g.src.is_empty())
+            .filter(|g| !g.url.is_empty() && (!g.src.is_empty() || g.gif_src.as_deref().is_some_and(|s| !s.is_empty())))
             .collect())
     }
 
