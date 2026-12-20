@@ -1311,7 +1311,6 @@ impl RustCord {
                 }
                 return;
             }
-        }
         // --- webview picker ---
         let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
         let webview_apps: Vec<(String, Option<String>)> = rail.clone();
