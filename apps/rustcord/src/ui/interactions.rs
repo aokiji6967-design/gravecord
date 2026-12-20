@@ -243,6 +243,18 @@ impl RustCord {
     /// RustCord's (a button, select or form; slash commands report on their own).
     pub fn interaction_done(&mut self, nonce: &str, ok: bool) -> bool {
         let mut ours = false;
+        // An autocomplete answer (interaction type 8) is not a failure when
+        // the app chooses to show nothing.
+        if let Some(d) = self.compose.command.as_mut() {
+            if d.suggest.as_ref().is_some_and(|s| s.nonce.as_deref() == Some(nonce)) {
+                if let Some(s) = &mut d.suggest {
+                    if !ok {
+                        s.rows.clear();
+                    }
+                }
+                return true;
+            }
+        }
         if self.interaction.as_ref().is_some_and(|p| p.nonce == nonce) {
             let p = self.interaction.take();
             if !ok {
@@ -260,6 +272,102 @@ impl RustCord {
             ours = true;
         }
         ours
+    }
+
+    /// `INTERACTION_CREATE`: the app's answer to one of RustCord's
+    /// interactions. Autocomplete suggestions (type 8) fill the focused
+    /// option's list; anything else is just an acknowledgement.
+    pub fn interaction_create(&mut self, d: &Value) {
+        let nonce = d["nonce"].as_str().unwrap_or_default();
+        let Some(data) = d["data"].as_object() else { return };
+        let choices = data.get("choices").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        let Some(cmd) = self.compose.command.as_mut() else { return };
+        let Some(s) = cmd.suggest.as_mut() else { return };
+        if s.nonce.as_deref() != Some(nonce) {
+            return;
+        }
+        s.rows = choices
+            .iter()
+            .filter_map(|c| {
+                let name = c["name"].as_str().unwrap_or_default();
+                if name.is_empty() {
+                    return None;
+                }
+                // A choice's value may be a string or a number.
+                let value = match &c["value"] {
+                    Value::String(v) => v.clone(),
+                    v if !v.is_null() => v.to_string().trim_matches('"').to_string(),
+                    _ => name.to_string(),
+                };
+                Some((name.to_string(), value))
+            })
+            .collect();
+        s.sel = 0;
+    }
+
+    /// Asks the app for autocomplete on the command's focused option, once the
+    /// value has settled (Discord asks as you type; a short wait keeps one
+    /// request per pause instead of one per key).
+    pub(super) fn command_suggest_tick(&mut self) {
+        let Some(d) = self.compose.command.as_mut() else { return };
+        let Some(field) = self.compose.command_focus.clone() else { return };
+        let value = d.values.iter().find(|(n, _)| *n == field).map(|(_, v)| v.clone()).unwrap_or_default();
+        let fresh = d
+            .suggest
+            .as_ref()
+            .is_some_and(|s| s.option == field && s.asked == value && s.rows.is_empty() && s.nonce.is_some());
+        match d.suggest.as_mut() {
+            Some(s) if s.option == field => {
+                if s.asked == value {
+                    return;
+                }
+                if s.at.elapsed() < std::time::Duration::from_millis(300) {
+                    self.ctx.request_repaint_after(std::time::Duration::from_millis(300) - s.at.elapsed());
+                    return;
+                }
+            }
+            _ => {
+                d.suggest = Some(crate::features::Suggest { option: field.clone(), asked: String::new(), at: std::time::Instant::now(), nonce: None, rows: Vec::new(), sel: 0, nav: 0, pick: false });
+                return;
+            }
+        }
+        if fresh {
+            return;
+        }
+        let (Some(session_id), Some(app)) = (self.store.session_id.clone(), d.cmd["application_id"].as_str().and_then(|a| a.parse::<u64>().ok()).map(Id)) else { return };
+        let guild = self.store.channels.get(&d.channel).and_then(|c| c.guild_id);
+        let nonce = new_nonce();
+        let filled: Vec<(String, String)> = d.values.clone();
+        if let Some(s) = &mut d.suggest {
+            s.asked = value.clone();
+            s.nonce = Some(nonce.clone());
+            s.at = std::time::Instant::now();
+            s.rows.clear();
+            s.sel = 0;
+        }
+        let body = json!({
+            "type": 4,
+            "nonce": nonce,
+            "guild_id": guild.map(|g| g.to_string()),
+            "channel_id": d.channel.to_string(),
+            "application_id": app.to_string(),
+            "session_id": session_id,
+            "data": {
+                "version": d.cmd["version"],
+                "id": d.cmd["id"],
+                "name": d.cmd["name"],
+                "type": d.cmd["type"].as_u64().unwrap_or(1),
+                "options": filled.iter().filter(|(n, v)| !v.is_empty() && *n != field).map(|(n, v)| json!({ "type": 3, "name": n, "value": v })).collect::<Vec<_>>(),
+                "guild_id": d.cmd["guild_id"].as_str().map(|g| json!(g)),
+                "application_command": d.cmd,
+                "focused_option": json!({ "type": 3, "name": field, "value": value }),
+                "option": json!({ "type": 3, "name": field, "value": value }),
+                "query": value,
+                "subcommand": d.path.last().map(|n| json!(n)),
+                "path": d.path,
+            },
+        });
+        self.api(&format!("interact:{nonce}"), reqwest::Method::POST, "/interactions", Some(body));
     }
 
     /// `INTERACTION_MODAL_CREATE`: an app answered with a form.

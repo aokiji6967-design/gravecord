@@ -1344,7 +1344,7 @@ impl RustCord {
         } else if let Some((cmd, app_name, path)) = chosen {
             self.drafts.insert(ch, String::new());
             self.compose.apps_sel = 0;
-            self.compose.command = Some(CommandDraft { channel: ch, cmd, app_name, path, values: Vec::new() });
+            self.compose.command = Some(CommandDraft { channel: ch, cmd, app_name, path, values: Vec::new(), suggest: None });
         } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.compose.apps_dismissed = Some((ch, draft));
         }
@@ -1466,6 +1466,9 @@ impl RustCord {
                                     .hint_text(RichText::new(hint).color(t.text_muted))
                                     .font(FontId::proportional(14.0)),
                             );
+                            if r.has_focus() {
+                                self.compose.command_focus = Some(name.clone());
+                            }
                             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                 run = true;
                             }
@@ -1475,6 +1478,60 @@ impl RustCord {
                 if has_subcommands {
                     // What to do instead: the list, one word further.
                     ui.label(RichText::new(crate::i18n::tr("Type a subcommand: it is offered in the / list above the box.")).size(12.0).color(t.text_muted));
+                }
+                // Autocomplete: the app's suggestions for the focused option,
+                // under the fields (Discord's "Options" list).
+                let key = d.suggest.as_ref().map(|s| (s.option.clone(), s.rows.clone(), s.sel));
+                if let Some((option, rows, sel)) = key.filter(|(_, rows, _)| !rows.is_empty()) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(crate::i18n::tr("Options")).size(12.0).color(t.text_muted));
+                    let mut picked = None;
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for (i, (shown, value)) in rows.iter().enumerate() {
+                            let on = i == sel;
+                            let r = ui.add(Label::new(RichText::new(shown).size(14.0).color(if on { t.header_primary } else { t.text_normal })).sense(Sense::click()));
+                            if on {
+                                ui.painter().rect_filled(r.rect.expand2(vec2(4.0, 2.0)), 4.0, t.bg_hover);
+                            }
+                            if r.clicked() {
+                                picked = Some(value.clone());
+                            }
+                        }
+                    });
+                    if let Some(picked) = picked {
+                        if let Some((_, v)) = d.values.iter_mut().find(|(n, _)| *n == option) {
+                            *v = picked;
+                        }
+                        if let Some(s) = &mut d.suggest {
+                            s.rows.clear();
+                            s.nonce = None;
+                        }
+                    }
+                    let _ = ui.input(|i| {
+                        if i.key_pressed(Key::ArrowDown) {
+                            if let Some(s) = &mut d.suggest { s.nav += 1; }
+                        }
+                        if i.key_pressed(Key::ArrowUp) {
+                            if let Some(s) = &mut d.suggest { s.nav -= 1; }
+                        }
+                        if i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab) {
+                            if let Some(s) = &mut d.suggest { s.pick = true; }
+                        }
+                    });
+                    if let Some(s) = &mut d.suggest {
+                        let n = s.rows.len().max(1);
+                        s.sel = (s.sel as i64 + s.nav as i64).rem_euclid(n as i64) as usize;
+                        s.nav = 0;
+                        if std::mem::take(&mut s.pick) {
+                            if let Some((_, value)) = s.rows.get(s.sel).cloned() {
+                                if let Some((_, v)) = d.values.iter_mut().find(|(n, _)| *n == option) {
+                                    *v = value;
+                                }
+                                s.rows.clear();
+                                s.nonce = None;
+                            }
+                        }
+                    }
                 }
             });
         if run {

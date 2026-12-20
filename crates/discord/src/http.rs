@@ -1016,6 +1016,56 @@ impl Http {
     }
 
     /// Discord's GIF picker: trending GIFs (no query) or a search, via Tenor.
+    /// Autocomplete for a slash command's option, as Discord's client sends
+    /// it while you type: interaction type 4 with the focused option, under
+    /// `nonce` (the answer comes back as an interaction for that nonce).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn command_autocomplete(
+        &self,
+        application: Id,
+        guild: Option<Id>,
+        channel: Id,
+        session_id: &str,
+        nonce: &str,
+        cmd: &Value,
+        path: &[String],
+        option: &str,
+        value: &str,
+        filled: &[(String, String)],
+    ) -> Result<()> {
+        let names: Vec<&str> = path.iter().map(String::as_str).collect();
+        let options: Vec<Value> = filled
+            .iter()
+            .filter(|(n, v)| !v.is_empty() && n != option)
+            .map(|(n, v)| json!({ "type": 3, "name": n, "value": v }))
+            .collect();
+        let focused = json!({ "type": 3, "name": option, "value": value });
+        let body = json!({
+            "type": 4,
+            "nonce": nonce,
+            "guild_id": guild.map(|g| g.to_string()),
+            "channel_id": channel.to_string(),
+            "application_id": application.to_string(),
+            "session_id": session_id,
+            "data": {
+                "version": cmd["version"],
+                "id": cmd["id"],
+                "name": cmd["name"],
+                "type": cmd["type"].as_u64().unwrap_or(1),
+                "options": options,
+                "guild_id": cmd["guild_id"].as_str().map(|g| json!(g)),
+                "application_command": cmd,
+                "focused_option": focused,
+                "option": focused,
+                "query": value,
+                "subcommand": names.last().map(|n| json!(n)),
+                "path": names,
+            },
+        });
+        self.request(Method::POST, "/interactions", Some(body)).await?;
+        Ok(())
+    }
+
     /// Click a bot's button or pick from its select menu (`values`), the way
     /// the official client does: an interaction of type 3.
     #[allow(clippy::too_many_arguments)]

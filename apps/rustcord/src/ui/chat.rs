@@ -3916,7 +3916,9 @@ impl RustCord {
             super::paint_text_emoji(ui, &tp, pos2(lead.right(), mid), &author, FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into())), name_color);
         }
 
+        self.compose.command_focus = None;
         self.command_bar(ui, ch);
+        self.command_suggest_tick();
         self.schedule_bar(ui, ch);
 
         let id = egui::Id::new(("composer", ch.0));

@@ -115,6 +115,9 @@ pub struct ComposeTools {
     pub schedule: Option<(Id, chrono::DateTime<chrono::Local>)>,
     pub schedule_dialog: Option<ScheduleDraft>,
     pub command: Option<CommandDraft>,
+    /// The option field of the command bar with keyboard focus this frame
+    /// (autocomplete is asked for it).
+    pub command_focus: Option<String>,
     /// The composer's rect this frame (the command list sits above it).
     pub composer_rect: Option<(Id, egui::Rect)>,
     /// Escape closed the command list for this draft.
@@ -211,6 +214,24 @@ pub struct CommandDraft {
     pub path: Vec<String>,
     /// Option name → typed value.
     pub values: Vec<(String, String)>,
+    /// Autocomplete for the focused option: (option name, value last asked
+    /// about, when asked, suggestions, highlighted one). Discord asks the
+    /// app as you type and shows what it answers under the field.
+    pub suggest: Option<Suggest>,
+}
+
+/// One option's autocomplete state (see [`CommandDraft::suggest`]).
+pub struct Suggest {
+    pub option: String,
+    pub asked: String,
+    pub at: std::time::Instant,
+    /// The last nonce sent, so a late answer for an older one is dropped.
+    pub nonce: Option<String>,
+    pub rows: Vec<(String, String)>,
+    pub sel: usize,
+    /// Arrows pressed this frame, and Enter picking the highlighted row.
+    pub nav: i32,
+    pub pick: bool,
 }
 
 pub struct EmojiPicker {

@@ -1915,7 +1915,7 @@ impl RustCord {
             "INTERACTION_SUCCESS" => {
                 self.interaction_done(d["nonce"].as_str().unwrap_or(""), true);
             }
-            "INTERACTION_CREATE" => log::debug!("interaction accepted"),
+            "INTERACTION_CREATE" => self.interaction_create(&d),
             // An app answered a button or command with a form to fill in.
             "INTERACTION_MODAL_CREATE" => self.open_bot_modal(&d),
             "MESSAGE_POLL_VOTE_ADD" => self.store.poll_vote_event(true, &d),
