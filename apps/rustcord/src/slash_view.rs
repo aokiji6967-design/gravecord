@@ -70,7 +70,7 @@ pub fn picker_html(rows: &[(String, String, String, String)], apps: &[(String, O
         let active = filter == Some(app.as_str());
         let img = match icon {
             Some(u) => format!("<img src='{}' />", esc(u)),
-            None => "<span class='letter'>{}</span>".format(esc(app).chars().next().map(|c| c.to_string()).unwrap_or_default()),
+            None => format!("<span class='letter'>{}</span>", esc(app).chars().next().map(|c| c.to_string()).unwrap_or_default()),
         };
         rail.push_str(&format!("<div class='app{}' title='{name}' data-app=\"{name}\">{img}</div>", if active { " active" } else { "" }, name = esc(app), img = img));
     }

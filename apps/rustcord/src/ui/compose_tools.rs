@@ -1222,6 +1222,7 @@ impl RustCord {
         let height = (shown.len() as f32 * 50.0 + 40.0 * 3.0).clamp(140.0, 420.0);
         let rect = Rect::from_min_max(pos2(composer.left(), composer.top() - 8.0 - height), pos2(composer.right(), composer.top() - 8.0));
         // Webview path: render the picker in an in-app webview when possible.
+        use std::hash::Hash;
         let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
         let webview_apps: Vec<(String, Option<String>)> = rail.clone();
         // Compute a hash of the current data to detect changes.
@@ -1231,7 +1232,7 @@ impl RustCord {
         loading.hash(&mut hasher);
         error.hash(&mut hasher);
         app_filter.hash(&mut hasher);
-        let data_hash = hasher.finish();
+        let data_hash = std::hash::Hasher::finish(&hasher);
         let changed = data_hash != self.slash_view_hash;
         let need_create = self.slash_view.is_none() || self.slash_view_for.as_ref().map_or(true, |(c, d)| *c != ch || *d != draft) || changed;
         if need_create {
@@ -1311,6 +1312,7 @@ impl RustCord {
                 return;
             }
         // --- webview picker ---
+        use std::hash::Hash;
         let webview_rows: Vec<(String, String, String, String)> = shown.iter().map(|e| (e.app.clone(), e.label(), e.description.clone(), e.app_icon.clone().unwrap_or_default())).collect();
         let webview_apps: Vec<(String, Option<String>)> = rail.clone();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1319,7 +1321,7 @@ impl RustCord {
         loading.hash(&mut hasher);
         error.hash(&mut hasher);
         app_filter.hash(&mut hasher);
-        let data_hash = hasher.finish();
+        let data_hash = std::hash::Hasher::finish(&hasher);
         let need_create = self.slash_view.is_none() || self.slash_view_for.as_ref().map_or(true, |(c, d)| *c != ch || *d != draft) || data_hash != self.slash_view_hash;
         if need_create {
             self.slash_view = None;
