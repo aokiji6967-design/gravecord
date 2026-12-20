@@ -23,6 +23,7 @@ mod features;
 mod login_view;
 mod captcha_view;
 mod modal_view;
+mod slash_view;
 #[cfg(feature = "memprof")]
 mod memprof;
 mod embed_view;

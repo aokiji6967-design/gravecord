@@ -293,6 +293,12 @@ pub struct RustCord {
     pub bot_modal_view: Option<crate::modal_view::ModalView>,
     /// Screen rect for the bot modal webview.
     pub bot_modal_rect: Option<egui::Rect>,
+    /// In-app webview for the slash command picker (replaces the egui
+    /// launcher), and the draft it was opened for.
+    pub slash_view: Option<crate::slash_view::SlashView>,
+    pub slash_view_for: Option<(Id, String)>,
+    /// Hash of the last data sent to the slash webview (to detect changes).
+    pub slash_view_hash: u64,
     /// A captcha Discord demanded for a message, waiting for the person to solve it.
     pub captcha: Option<CaptchaPrompt>,
     /// When the login page opened (dev aid `RUSTCORD_DEV_VIEW=login-done`).
@@ -731,6 +737,9 @@ impl RustCord {
             login_view: None,
             bot_modal_view: None,
             bot_modal_rect: None,
+            slash_view: None,
+            slash_view_for: None,
+            slash_view_hash: 0,
             captcha: None,
             login_opened_at: None,
             retired_login_view: None,
@@ -4483,7 +4492,7 @@ impl eframe::App for RustCord {
         self.title_bar(ctx);
         match self.screen {
             Screen::Login => self.login_ui(ctx),
-            Screen::Main => self.main_ui(ctx),
+            Screen::Main => self.main_ui(ctx, frame),
         }
         self.check_window_frame(ctx);
         // Games the profile cards drew but RustCord doesn't know yet.

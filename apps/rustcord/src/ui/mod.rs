@@ -286,7 +286,7 @@ impl RustCord {
         }
     }
 
-    pub fn main_ui(&mut self, ctx: &egui::Context) {
+    pub fn main_ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let t = self.theme.clone();
         let start = std::time::Instant::now();
         let themed = t.gradient.is_some();
@@ -440,7 +440,7 @@ impl RustCord {
         self.poll_dialog_ui(ctx);
         self.schedule_dialog_ui(ctx);
         self.expression_picker_ui(ctx);
-        self.app_launcher_ui(ctx);
+        self.app_launcher_ui(ctx, frame);
         self.mention_list_ui(ctx);
         self.emoji_picker_ui(ctx);
         self.forward_ui(ctx);
